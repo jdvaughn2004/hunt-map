@@ -301,6 +301,24 @@ function moonDay(day, lat, lon) {
   for (let m = 0; m <= 1440; m += 5) { const t = new Date(+d0 + m*60000); const a = SunCalc.getMoonPosition(t, lat, lon).altitude; if (!hi || a > hi.a) hi = {a, t}; if (!lo || a < lo.a) lo = {a, t}; }
   return {rise: mt.rise, set: mt.set, over: hi.t, under: lo.t, ill: SunCalc.getMoonIllumination(new Date(+d0 + 12*3600000))};
 }
+/* ---------- small animated icons for the sun & moon rows ---------- */
+// Moon drawn in the real phase for that day: lit side right while waxing, left while waning (northern sky).
+function moonPhaseSVG(phase, frac) {
+  const c = 12, r = 8, k = Math.min(1, Math.max(0, frac)), waxing = phase < 0.5;
+  const rx = (r * Math.abs(2 * k - 1)).toFixed(2), sLit = waxing ? 1 : 0, sTerm = k > 0.5 ? sLit : 1 - sLit;
+  const lit = k < 0.02 ? '' : k > 0.98 ? `<circle cx="${c}" cy="${c}" r="${r}" class="mn-lit"/>`
+    : `<path class="mn-lit" d="M${c} ${c - r}A${r} ${r} 0 0 ${sLit} ${c} ${c + r}A${rx} ${r} 0 0 ${sTerm} ${c} ${c - r}Z"/>`;
+  return `<svg viewBox="0 0 24 24" class="wi wi-moon"><circle cx="${c}" cy="${c}" r="${r + 2.5}" class="mn-glow"/><circle cx="${c}" cy="${c}" r="${r}" class="mn-dark"/>${lit}</svg>`;
+}
+const hoof = cls => `<svg viewBox="0 0 24 24" class="wi ${cls}"><g class="hf"><path d="M11.1 2.2C7.9 5.6 6.2 10.4 6.9 14.9c.4 2.7 2.1 4.5 4.2 3.9z"/><path d="M12.9 2.2c3.2 3.4 4.9 8.2 4.2 12.7-.4 2.7-2.1 4.5-4.2 3.9z"/><circle cx="8.2" cy="21.4" r="1.3"/><circle cx="15.8" cy="21.4" r="1.3"/></g></svg>`;
+const WICON = {
+  legal: `<svg viewBox="0 0 24 24" class="wi wi-legal"><circle cx="12" cy="12" r="9" class="rt-pulse"/><circle cx="12" cy="12" r="7"/><path d="M12 2.5v6M12 15.5v6M2.5 12h6M15.5 12h6"/><circle cx="12" cy="12" r="1.1" class="rt-dot"/></svg>`,
+  sun: `<svg viewBox="0 0 24 24" class="wi wi-sun"><defs><clipPath id="wiSky"><rect x="0" y="0" width="24" height="17"/></clipPath></defs><g clip-path="url(#wiSky)"><g class="sn-body"><g class="sn-rays"><path d="M12 3.5v2M5.6 8.2l1.4 1.4M18.4 8.2 17 9.6M3.5 14h2M20.5 14h-2"/></g><circle cx="12" cy="15" r="4.6" class="sn-disc"/></g></g><path d="M2 17.5h20" class="hz"/><path d="M6 20.5h12" class="hz hz2"/></svg>`,
+  arc: `<svg viewBox="0 0 24 24" class="wi wi-arc"><path d="M3.5 16a8.5 8.5 0 0 1 17 0" class="arc-path"/><path d="M1.5 16.5h21" class="hz"/><defs><clipPath id="wiArcSky"><rect x="0" y="0" width="24" height="16.5"/></clipPath></defs><g clip-path="url(#wiArcSky)"><g class="arc-arm"><circle cx="12" cy="7.5" r="2.4" class="arc-moon"/></g></g></svg>`,
+  major: hoof('wi-major'),
+  minor: hoof('wi-minor'),
+};
+const wl = (icon, label) => `<div class="wl">${icon}<span>${label}</span></div>`;
 function sunMoonHTML() {
   const at = hereLatLon(); let html = '';
   [0, 1].forEach(k => {
@@ -308,12 +326,12 @@ function sunMoonHTML() {
     const w = legalWindow(d, at[0], at[1]), m = moonDay(d, at[0], at[1]);
     const span = (t, mins) => t ? `${fmtT(+t - mins*60000)}–${fmtT(+t + mins*60000)}` : null;
     html += `<div class="card" style="margin-top:12px"><h3>${k === 0 ? 'Today' : 'Tomorrow'} · ${fmtDate(d)}</h3><div class="kv">
-      <div>Legal light</div><div><b>${fmtT(w.start)} – ${fmtT(w.end)}</b></div>
-      <div>Sunrise / set</div><div>${fmtT(w.sunrise)} / ${fmtT(w.sunset)}</div>
-      <div>Moon</div><div>${PHASES[phaseIdx(m.ill.phase)]}, ${Math.round(m.ill.fraction * 100)}% lit</div>
-      <div>Moon over / under</div><div>${fmtT(m.over)} / ${fmtT(m.under)}</div>
-      <div>Solunar majors</div><div>${[span(m.over, 60), span(m.under, 60)].filter(Boolean).join(', ') || '—'}</div>
-      <div>Solunar minors</div><div>${[span(m.rise, 30), span(m.set, 30)].filter(Boolean).join(', ') || '—'}</div></div></div>`;
+      ${wl(WICON.legal, 'Legal light')}<div><b>${fmtT(w.start)} – ${fmtT(w.end)}</b></div>
+      ${wl(WICON.sun, 'Sunrise / set')}<div>${fmtT(w.sunrise)} / ${fmtT(w.sunset)}</div>
+      ${wl(moonPhaseSVG(m.ill.phase, m.ill.fraction), 'Moon')}<div>${PHASES[phaseIdx(m.ill.phase)]}, ${Math.round(m.ill.fraction * 100)}% lit</div>
+      ${wl(WICON.arc, 'Moon over / under')}<div>${fmtT(m.over)} / ${fmtT(m.under)}</div>
+      ${wl(WICON.major, 'Solunar majors')}<div>${[span(m.over, 60), span(m.under, 60)].filter(Boolean).join(', ') || '—'}</div>
+      ${wl(WICON.minor, 'Solunar minors')}<div>${[span(m.rise, 30), span(m.set, 30)].filter(Boolean).join(', ') || '—'}</div></div></div>`;
   });
   return html + `<div class="small muted">Legal light uses Georgia's deer rule: 30 minutes before sunrise to 30 minutes after sunset. Turkey and migratory birds end at sunset. Solunar evidence is mixed, so use it as a tiebreaker.</div>`;
 }
