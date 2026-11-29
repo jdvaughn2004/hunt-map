@@ -90,7 +90,7 @@ const S = {
   pins: ls.get('pins', []),
   coneFrom: ls.get('coneFrom', 'me'), coneLen: ls.get('coneLen', 200),
   base: ls.get('base2', 'hd'),
-  showParcels: ls.get('showParcels', true), showCone: ls.get('showCone', true), showLabels: ls.get('showLabels', true),
+  showParcels: ls.get('showParcels', true), showCone: ls.get('showCone', true), showLabels: ls.get('showLabels', true), ownerLabels: ls.get('ownerLabels', true), labelMinAc: ls.get('labelMinAc', 40),
   parcelSets: [], photos: [],
 };
 // v1 pins used a few type names that no longer exist
@@ -495,7 +495,7 @@ function addLive(src, feats, cached) {
     const nf = {type: 'Feature', id, geometry: f.geometry, properties: cached ? f.properties : Object.assign(src.map(f.properties || {}), {Source: `${src.name} · ${src.by}`})};
     st.feat.set(id, nf); fresh.push(nf);
   }
-  if (fresh.length) { st.layer.addData(fresh); updateParcelHere(); }
+  if (fresh.length) { st.layer.addData(fresh); updateParcelHere(); scheduleOwnerLabels(); }
   return fresh.length;
 }
 const saveLiveT = {};
@@ -664,12 +664,44 @@ function parcelSummary(f) {
   const o = pick(pr, RX.owner), a = pick(pr, RX.acres), id = pick(pr, RX.id), ad = pick(pr, RX.addr);
   return {owner: o ? o[1] : '(owner field not found)', acres: a ? a[1] : null, id: id ? id[1] : null, addr: ad ? ad[1] : null, calc: acresOf(f.geometry)};
 }
+/* Price: county layers name their value fields differently (FMV, TOT_APPR, SalePrice...), so match by pattern. */
+const nk = k => String(k).toLowerCase().replace(/[^a-z0-9]/g, '');
+const money = v => { if (v == null || v === '') return null; const n = typeof v === 'number' ? v : parseFloat(String(v).replace(/[$,\s]/g, '')); return isFinite(n) && n > 0 ? n : null; };
+const usd = n => '$' + Math.round(n).toLocaleString();
+const NOTVAL = /land|lnd|imp|bldg|bld|struct|acc|pct|code|cd$|yr|year|date|dt$|prev|prior|exempt|exm|homestead|tax$|taxdue|millage/;
+function parcelPrice(pr) {
+  const out = {value: null, assessed: null, land: null, sale: null, saleDate: null};
+  for (const [k, v] of Object.entries(pr || {})) {
+    const n = nk(k);
+    if (/sale|sold|deed|consideration/.test(n) && /date|dt|yr|year/.test(n)) { if (out.saleDate == null && v != null && v !== '') out.saleDate = v; continue; }
+    const m = money(v); if (m == null) continue;
+    if (out.sale == null && (/^(price|consideration|saleprice|lastsaleprice)$/.test(n) || (/sale|sold/.test(n) && /price|prc|amt|amount|val/.test(n)))) out.sale = m;
+    else if (out.land == null && /^(land|lnd)/.test(n) && /val|appr|fmv|mkt/.test(n)) out.land = m;
+    else if (/assd|assess/.test(n) && !NOTVAL.test(n)) { if (out.assessed == null) out.assessed = m; }
+    else if (/fmv|fairm|mktval|marketval|appr|totval|totalval|curval|currval|parcelval|propval|^value$|^totalvalue$/.test(n) && !NOTVAL.test(n) && !/sale/.test(n)) { if (out.value == null || m > out.value) out.value = m; }
+  }
+  return out;
+}
+function saleDateStr(v) {
+  if (typeof v === 'number' && v > 1e11) return new Date(v).toLocaleDateString(undefined, {month: 'short', year: 'numeric'});
+  return String(v).replace(/T.*$/, '').replace(/ 00:00:00.*$/, '');
+}
+function priceHTML(f, s) {
+  const p = parcelPrice(f.properties), ac = parseFloat(s.acres) || s.calc || 0, parts = [];
+  if (p.value) parts.push(`<b>${usd(p.value)}</b> value${ac >= 1 ? ` · ${usd(p.value / ac)}/ac` : ''}${p.land ? ` · land ${usd(p.land)}` : ''}`);
+  else if (p.assessed) parts.push(`<b>${usd(p.assessed / 0.4)}</b> est. value <span class="muted">(assessed ${usd(p.assessed)} = 40% in GA)</span>`);
+  else if (p.land) parts.push(`<b>${usd(p.land)}</b> land value${ac >= 1 ? ` · ${usd(p.land / ac)}/ac` : ''}`);
+  if (p.sale) parts.push(`Last sale <b>${usd(p.sale)}</b>${p.saleDate ? ' · ' + esc(saleDateStr(p.saleDate)) : ''}${ac >= 1 ? ` · ${usd(p.sale / ac)}/ac` : ''}`);
+  if (!parts.length) return `<div class="small muted" style="margin-top:4px">💲 No price in this county's free data</div>`;
+  return parts.map(t => `<div class="small" style="margin-top:4px">💲 ${t}</div>`).join('');
+}
 function parcelPopup(f) {
   const s = parcelSummary(f), pr = f.properties || {};
   const rows = Object.entries(pr).filter(([k, v]) => v !== null && v !== '').map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('');
   return `<div><div style="font-size:16px;font-weight:700;color:var(--yellow)">${esc(s.owner)}</div>
     <div class="small">${s.id ? 'Parcel ' + esc(s.id) + ' · ' : ''}${s.acres != null ? esc(s.acres) + ' ac (tax)' : ''}${s.calc ? ` · ${s.calc.toFixed(1)} ac (drawn)` : ''}</div>
     ${s.addr ? `<div class="small muted">${esc(s.addr)}</div>` : ''}
+    ${priceHTML(f, s)}
     ${pr['Land cover'] ? `<div class="small" style="margin-top:4px">🌲 ${esc(pr['Land cover'])}</div>` : ''}
     <details style="margin-top:6px"><summary class="small">All fields</summary><table class="attrs">${rows}</table></details></div>`;
 }
@@ -684,7 +716,7 @@ function buildParcelLayer() {
   syncParcelVisibility();
   const n = fileIndex.length;
   $('#parcelStatus').innerHTML = n ? `<b>${n.toLocaleString()}</b> parcels from ${S.parcelSets.map(s => esc(s.name)).join(', ')}` : 'No extra files loaded.';
-  updateParcelHere();
+  updateParcelHere(); scheduleOwnerLabels();
 }
 function updateParcelHere() {
   let top = '', cardHtml = '';
@@ -697,6 +729,63 @@ function updateParcelHere() {
   $('#topParcel').textContent = top;
   const c = $('#landHereCard'); c.innerHTML = cardHtml; c.style.display = cardHtml ? 'block' : 'none';
 }
+/* ---------- owner names on big tracts ---------- */
+const ownerLabelLayer = L.layerGroup().addTo(parcelLayer);
+const OWNER_LABEL_MIN_Z = 13, OWNER_LABEL_MAX = 120;
+function bbOf(f) {
+  if (f._bb) return f._bb;
+  let w = 180, s = 90, e = -180, n = -90;
+  ringsOf(f.geometry).forEach(p => p[0].forEach(([x, y]) => { if (x < w) w = x; if (x > e) e = x; if (y < s) s = y; if (y > n) n = y; }));
+  return f._bb = [w, s, e, n];
+}
+// A spot inside the tract for the name: the centroid of its biggest piece, or the nearest inside point if the shape is bent.
+function labelPoint(f) {
+  if (f._lp !== undefined) return f._lp;
+  const polys = ringsOf(f.geometry); if (!polys.length) return f._lp = null;
+  const lat0 = polys[0][0][0][1], big = polys.reduce((a, p) => ringArea(p[0], lat0) > ringArea(a[0], lat0) ? p : a), r = big[0];
+  let A = 0, cx = 0, cy = 0;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) { const c = r[j][0] * r[i][1] - r[i][0] * r[j][1]; A += c; cx += (r[j][0] + r[i][0]) * c; cy += (r[j][1] + r[i][1]) * c; }
+  let pt = A ? [cx / (3 * A), cy / (3 * A)] : r[0];
+  if (!inGeom(pt, {type: 'Polygon', coordinates: big})) {
+    const [w, s, e, n] = bbOf(f); let best = null, bd = Infinity;
+    for (let i = 1; i < 12; i++) for (let k = 1; k < 12; k++) {
+      const q = [w + (e - w) * i / 12, s + (n - s) * k / 12];
+      if (!inGeom(q, {type: 'Polygon', coordinates: big})) continue;
+      const d = (q[0] - pt[0]) ** 2 + (q[1] - pt[1]) ** 2; if (d < bd) { bd = d; best = q; }
+    }
+    pt = best || pt;
+  }
+  return f._lp = [pt[1], pt[0]];
+}
+const niceName = t => { t = String(t).trim(); if (t === t.toUpperCase()) t = t.toLowerCase().replace(/\b([a-z])/g, c => c.toUpperCase()).replace(/\b(Llc|Lp|Inc|Ii|Iii|Iv)\b/g, w => w.toUpperCase()); return t.length > 30 ? t.slice(0, 29) + '…' : t; };
+function renderOwnerLabels() {
+  ownerLabelLayer.clearLayers();
+  if (!S.ownerLabels || !S.showParcels || map.getZoom() < OWNER_LABEL_MIN_Z) return;
+  const b = map.getBounds(), cand = [];
+  for (const {f} of allParcels()) {
+    const bb = bbOf(f); if (bb[2] < b.getWest() || bb[0] > b.getEast() || bb[3] < b.getSouth() || bb[1] > b.getNorth()) continue;
+    const s = parcelSummary(f); if (!s.owner || /^\(owner/.test(s.owner)) continue;
+    const ac = parseFloat(s.acres) || s.calc || 0; if (ac < S.labelMinAc) continue;
+    cand.push({f, s, ac});
+  }
+  cand.sort((a, c) => c.ac - a.ac);
+  const placed = [];
+  for (const c of cand) {
+    if (placed.length >= OWNER_LABEL_MAX) break;
+    const bb = bbOf(c.f), p1 = map.latLngToContainerPoint([bb[1], bb[0]]), p2 = map.latLngToContainerPoint([bb[3], bb[2]]);
+    if (Math.abs(p2.x - p1.x) < 60 || Math.abs(p2.y - p1.y) < 26) continue; // too small on screen to fit a name
+    const ll = labelPoint(c.f); if (!ll) continue;
+    const name = niceName(c.s.owner), pt = map.latLngToContainerPoint(ll), hw = Math.max(name.length * 3.6, 24) + 6;
+    const box = [pt.x - hw, pt.y - 16, pt.x + hw, pt.y + 16];
+    if (placed.some(o => !(box[2] < o[0] || box[0] > o[2] || box[3] < o[1] || box[1] > o[3]))) continue; // don't stack labels
+    placed.push(box);
+    L.marker(ll, {interactive: false, keyboard: false, icon: L.divIcon({className: 'own-lab', iconSize: null,
+      html: `<div>${esc(name)}<span>${Math.round(c.ac).toLocaleString()} ac</span></div>`})}).addTo(ownerLabelLayer);
+  }
+}
+let ownerLabelT = null;
+function scheduleOwnerLabels() { clearTimeout(ownerLabelT); ownerLabelT = setTimeout(() => { try { renderOwnerLabels(); } catch (e) {} }, 150); }
+map.on('moveend', scheduleOwnerLabels);
 function normalizeFC(gj) {
   if (Array.isArray(gj)) gj = {type: 'FeatureCollection', features: gj.flatMap(x => x.features || [])};
   if (gj.type === 'Feature') gj = {type: 'FeatureCollection', features: [gj]};
@@ -1194,8 +1283,11 @@ $$('#nav button').forEach(b => b.onclick = () => { if (b.dataset.page === 'cams'
 $('#bLayers').onclick = e => { e.stopPropagation(); endDrop(); const m = $('#layerMenu'); m.style.display = m.style.display === 'block' ? 'none' : 'block'; };
 $$('#baseSeg button').forEach(b => b.onclick = () => setBase(b.dataset.base));
 $('#chkParcels').checked = S.showParcels; $('#chkCone').checked = S.showCone; $('#chkLabels').checked = S.showLabels; $('#coneLen').value = String(S.coneLen);
-$('#chkParcels').onchange = e => { S.showParcels = e.target.checked; ls.set('showParcels', S.showParcels); syncParcelVisibility(); loadLiveParcels(); zoomHint(); };
+$('#chkParcels').onchange = e => { S.showParcels = e.target.checked; ls.set('showParcels', S.showParcels); syncParcelVisibility(); scheduleOwnerLabels(); loadLiveParcels(); zoomHint(); };
 $('#chkCone').onchange = e => { S.showCone = e.target.checked; ls.set('showCone', S.showCone); drawCone(); };
+$('#chkOwners').checked = S.ownerLabels; $('#labelMinAc').value = String(S.labelMinAc);
+$('#chkOwners').onchange = e => { S.ownerLabels = e.target.checked; ls.set('ownerLabels', S.ownerLabels); scheduleOwnerLabels(); };
+$('#labelMinAc').onchange = e => { S.labelMinAc = +e.target.value; ls.set('labelMinAc', S.labelMinAc); scheduleOwnerLabels(); };
 $('#chkLabels').onchange = e => { S.showLabels = e.target.checked; ls.set('showLabels', S.showLabels); map.fire('zoomend'); };
 $('#coneLen').onchange = e => { S.coneLen = +e.target.value; ls.set('coneLen', S.coneLen); drawCone(); };
 window.addEventListener('online', () => { loadLiveParcels(); syncOfflineUnderlay(); renderTop(); refreshWx(false); enrichWeather(); });

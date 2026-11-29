@@ -172,3 +172,6 @@ progress{width:100%;height:8px;margin-top:8px;accent-color:var(--accent)}
 .sg .nm{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sg .grow{flex:1;min-width:0}
 .sgi{font-size:16px;width:22px;text-align:center}
+.own-lab{pointer-events:none}
+.own-lab div{position:absolute;transform:translate(-50%,-50%);white-space:nowrap;text-align:center;font-size:12.5px;font-weight:700;line-height:1.15;color:#ffe45c;text-shadow:0 0 3px #000,0 0 3px #000,0 1px 2px #000}
+.own-lab span{display:block;font-size:10.5px;font-weight:600;color:#fff}
