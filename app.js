@@ -153,7 +153,7 @@ function sizeMapInner() {
   Object.assign(mapEl.style, {width: d + 'px', height: d + 'px', marginLeft: -d / 2 + 'px', marginTop: -d / 2 + 'px'});
 }
 sizeMapInner();
-const map = L.map(mapEl, {zoomControl: false, preferCanvas: true, maxZoom: 21, zoomSnap: 0.5, wheelPxPerZoomLevel: 90,
+const map = L.map(mapEl, {zoomControl: false, preferCanvas: true, renderer: L.canvas({padding: 0}), maxZoom: 21, zoomSnap: 0.5, wheelPxPerZoomLevel: 90,
   dragging: false, touchZoom: false}).setView(view.c, view.z); // finger pan/pinch/twist are handled below
 // The attribution has to stay readable on the visible screen, not in a corner of the bigger turning square.
 mapOuter.appendChild(map.attributionControl.getContainer()); map.attributionControl.getContainer().classList.add('attr-fixed');
@@ -165,7 +165,7 @@ const D2R = Math.PI / 180;
 const extraPad = () => { const s = map.getSize(); return L.point(Math.max(0, (s.x - mapOuter.clientWidth) / 2), Math.max(0, (s.y - mapOuter.clientHeight) / 2)); };
 function setRot(deg) {
   mapRot = ((deg % 360) + 540) % 360 - 180;
-  document.documentElement.style.setProperty('--rot', mapRot + 'deg');
+  mapEl.style.setProperty('--rot', mapRot + 'deg');
   const ta = $('#topArrow'); if (ta) ta.style.transform = mapRot ? `rotate(${mapRot}deg)` : '';
   const bn = $('#bNorth'); if (bn) { bn.style.display = Math.abs(mapRot) > 0.5 ? '' : 'none'; bn.querySelector('svg').style.transform = `rotate(${mapRot}deg)`; }
 }
@@ -207,6 +207,12 @@ function fitPopupOnScreen(popup) {
 }
 map.on('popupopen', e => setTimeout(() => fitPopupOnScreen(e.popup), 60));
 const ptrs = new Map(); let gest = null, inertia = null;
+/* Shapes drawn on the map canvas mid-drag land where the map was when the drag began (they snap back on release),
+   so GPS-driven redraws like the wind cone wait until the fingers are done. */
+const afterGestureQ = new Set();
+const gesturing = () => !!((gest && gest.moved) || inertia);
+function afterGesture(fn) { if (gesturing()) afterGestureQ.add(fn); else fn(); }
+function flushAfterGesture() { const fs = [...afterGestureQ]; afterGestureQ.clear(); fs.forEach(f => { try { f(); } catch (e) {} }); }
 const ptsMid = ps => ({x: ps.reduce((a, p) => a + p.x, 0) / ps.length, y: ps.reduce((a, p) => a + p.y, 0) / ps.length});
 const ptsDist = ps => Math.hypot(ps[1].x - ps[0].x, ps[1].y - ps[0].y);
 const ptsAng = ps => Math.atan2(ps[1].y - ps[0].y, ps[1].x - ps[0].x) / D2R;
@@ -226,12 +232,13 @@ function placeAt(m, z) {
   gest.cur = {c, z};
   // Re-pick and re-fit the property names while the fingers are still moving, not only after they lift.
   const now = performance.now();
-  if (now - lastLiveLabels > 120) { lastLiveLabels = now; try { renderOwnerLabels(); } catch (e) {} }
+  if (now - lastLiveLabels > 200) { lastLiveLabels = now; try { renderOwnerLabels(); } catch (e) {} }
 }
-let lastLiveLabels = 0;
+let lastLiveLabels = 0, pendingPlace = null, placeRaf = 0;
 function endGesture() {
   const g = gest; gest = null;
-  if (!g || !g.moved || !g.cur) return;
+  if (!g || !g.moved || !g.cur) { flushAfterGesture(); return; }
+  map.once('moveend', () => setTimeout(flushAfterGesture, 0));
   if (Math.abs(mapRot) < 4) setRot(0); // close to north: snap to it
   const z = map._limitZoom(g.cur.z);
   if (g.zoomed && Math.abs(z - map.getZoom()) > 1e-6 && map._zoomAnimated) map._animateZoom(g.cur.c, z, true, map.options.zoomSnap);
@@ -265,12 +272,14 @@ window.addEventListener('pointermove', e => {
     if (gest.twisting) setRot(gest.rot + twistDiff(a, gest.a));
   }
   z = Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), z));
-  placeAt(m, z);
+  pendingPlace = {m, z};
+  if (!placeRaf) placeRaf = requestAnimationFrame(() => { placeRaf = 0; if (pendingPlace && gest) placeAt(pendingPlace.m, pendingPlace.z); pendingPlace = null; });
   const t = performance.now(); gest.hist.push({t, x: m.x, y: m.y}); while (gest.hist.length > 2 && t - gest.hist[0].t > 100) gest.hist.shift();
   e.preventDefault();
 }, {passive: false});
 function pointerEnd(e) {
   if (!ptrs.has(e.pointerId)) return;
+  if (placeRaf) { cancelAnimationFrame(placeRaf); placeRaf = 0; if (pendingPlace && gest) placeAt(pendingPlace.m, pendingPlace.z); pendingPlace = null; }
   ptrs.delete(e.pointerId);
   if (!gest) return;
   if (ptrs.size) { anchorGesture(); return; }
@@ -359,10 +368,10 @@ function startGPS() {
     if (!meMarker) {
       meMarker = L.marker(S.me, {icon: L.divIcon({className: '', html: '<div class="me"></div>', iconSize: [20, 20]}), interactive: false, zIndexOffset: 2000}).addTo(map);
       accCircle = L.circle(S.me, {radius: S.acc, color: '#3b9cf5', weight: 1, fillOpacity: .08, interactive: false}).addTo(map);
-    } else { meMarker.setLatLng(S.me); accCircle.setLatLng(S.me).setRadius(S.acc); }
-    if (S.follow) map.panTo(S.me);
+    } else { meMarker.setLatLng(S.me); const me = S.me, acc = S.acc; afterGesture(() => accCircle.setLatLng(me).setRadius(acc)); }
+    if (S.follow && !gesturing()) map.panTo(S.me);
     if (first && (!S.wx || distBrg(S.me, [S.wx.lat, S.wx.lon]).m > 8000)) refreshWx(false);
-    drawCone(); updateParcelHere();
+    afterGesture(drawCone); updateParcelHere();
   }, err => { if (err.code === 1) toast('Location is off. The map still works without your GPS dot.'); },
   {enableHighAccuracy: true, maximumAge: 5000, timeout: 30000});
 }
@@ -399,7 +408,7 @@ function isLegal(ms, lat, lon) { const w = legalWindow(ms, lat, lon); return ms 
 function vecMean(dirs) { let x = 0, y = 0; dirs.forEach(d => { x += Math.cos(d*rad); y += Math.sin(d*rad); }); return (Math.atan2(y, x) / rad + 360) % 360; }
 
 function renderWx() {
-  renderTop(); drawCone();
+  renderTop(); afterGesture(drawCone);
   const body = $('#wxBody'); if (!body) return;
   if (!S.wx) { body.innerHTML = `<div class="card muted">${navigator.onLine ? 'Loading forecast…' : 'No signal and no saved forecast yet. Open the app once with signal.'}</div>` + sunMoonHTML(); return; }
   const ni = nowIdx(), si = selIdx(), h = S.wx.hours[si] || S.wx.hours[0];
@@ -670,7 +679,7 @@ function addLive(src, feats, cached) {
     if (!nf || st.feat.has(nf.id)) continue;
     st.feat.set(nf.id, nf); fresh.push(nf);
   }
-  if (fresh.length) { st.layer.addData(fresh); updateParcelHere(); scheduleOwnerLabels(); }
+  if (fresh.length) afterGesture(() => { st.layer.addData(fresh); updateParcelHere(); scheduleOwnerLabels(); });
   return fresh.length;
 }
 const saveLiveT = {};
@@ -887,8 +896,13 @@ function inRing(pt, r) { let c = false; for (let i = 0, j = r.length - 1; i < r.
 function inGeom(pt, g) { return ringsOf(g).some(p => inRing(pt, p[0]) && !p.slice(1).some(h => inRing(pt, h))); }
 // County acreage often comes with 9 decimals (289.534714164); one is plenty.
 const roundAc = v => { const n = typeof v === 'number' ? v : (v != null && /^\s*[\d.]+\s*$/.test(v) ? parseFloat(v) : NaN); return isFinite(n) ? Math.round(n * 10) / 10 : v; };
+const psMemo = new WeakMap();
 function parcelSummary(f) {
   const pr = f.properties || {};
+  const hit = psMemo.get(f); if (hit && hit.pr === pr) return hit.v;
+  const v = parcelSummaryRaw(f, pr); psMemo.set(f, {pr, v}); return v;
+}
+function parcelSummaryRaw(f, pr) {
   if ('Source' in pr && 'Owner' in pr) return {owner: pr.Owner || '(owner not in this free data)', acres: roundAc(pr.Acres ?? null), id: pr['Parcel ID'] ?? null, addr: pr.Address ?? null, calc: acresOf(f.geometry)};
   const o = pick(pr, RX.owner), a = pick(pr, RX.acres), id = pick(pr, RX.id), ad = pick(pr, RX.addr);
   return {owner: o ? o[1] : '(owner field not found)', acres: a ? roundAc(a[1]) : null, id: id ? id[1] : null, addr: ad ? ad[1] : null, calc: acresOf(f.geometry)};
