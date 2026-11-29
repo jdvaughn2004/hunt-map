@@ -714,11 +714,13 @@ function ringArea(r, lat0) { const k = 111320, kx = k * Math.cos(lat0 * rad); le
 function acresOf(g) { const ps = ringsOf(g); if (!ps.length) return null; const lat0 = ps[0][0][0][1]; let m2 = 0; ps.forEach(p => p.forEach((r, i) => m2 += i === 0 ? ringArea(r, lat0) : -ringArea(r, lat0))); return m2 / 4046.86; }
 function inRing(pt, r) { let c = false; for (let i = 0, j = r.length - 1; i < r.length; j = i++) { const [xi, yi] = r[i], [xj, yj] = r[j]; if (((yi > pt[1]) !== (yj > pt[1])) && (pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi)) c = !c; } return c; }
 function inGeom(pt, g) { return ringsOf(g).some(p => inRing(pt, p[0]) && !p.slice(1).some(h => inRing(pt, h))); }
+// County acreage often comes with 9 decimals (289.534714164); one is plenty.
+const roundAc = v => { const n = typeof v === 'number' ? v : (v != null && /^\s*[\d.]+\s*$/.test(v) ? parseFloat(v) : NaN); return isFinite(n) ? Math.round(n * 10) / 10 : v; };
 function parcelSummary(f) {
   const pr = f.properties || {};
-  if ('Source' in pr && 'Owner' in pr) return {owner: pr.Owner || '(owner not in this free data)', acres: pr.Acres ?? null, id: pr['Parcel ID'] ?? null, addr: pr.Address ?? null, calc: acresOf(f.geometry)};
+  if ('Source' in pr && 'Owner' in pr) return {owner: pr.Owner || '(owner not in this free data)', acres: roundAc(pr.Acres ?? null), id: pr['Parcel ID'] ?? null, addr: pr.Address ?? null, calc: acresOf(f.geometry)};
   const o = pick(pr, RX.owner), a = pick(pr, RX.acres), id = pick(pr, RX.id), ad = pick(pr, RX.addr);
-  return {owner: o ? o[1] : '(owner field not found)', acres: a ? a[1] : null, id: id ? id[1] : null, addr: ad ? ad[1] : null, calc: acresOf(f.geometry)};
+  return {owner: o ? o[1] : '(owner field not found)', acres: a ? roundAc(a[1]) : null, id: id ? id[1] : null, addr: ad ? ad[1] : null, calc: acresOf(f.geometry)};
 }
 /* Price: county layers name their value fields differently (FMV, TOT_APPR, SalePrice...), so match by pattern. */
 const nk = k => String(k).toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -1422,6 +1424,32 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
 }
 $('#bReload').onclick = () => location.reload();
 $('#bCheckUpd').onclick = () => { $('#updMsg').textContent = 'Checking…'; checkUpdate(true); };
+
+/* ---------- keep the app still: only the map zooms ---------- */
+// Safari's own pinch gesture would zoom the whole app; the map uses touch events, so it keeps working.
+['gesturestart', 'gesturechange', 'gestureend'].forEach(t => document.addEventListener(t, e => e.preventDefault(), {passive: false}));
+document.addEventListener('touchmove', e => { if (e.touches.length > 1 && !e.target.closest('#map')) e.preventDefault(); }, {passive: false});
+let lastTap = 0; // a quick double tap outside the map would zoom the page too
+document.addEventListener('touchend', e => { const now = Date.now(); if (now - lastTap < 300 && !e.target.closest('#map, input, textarea, select')) e.preventDefault(); lastTap = now; }, {passive: false});
+/* Tab bar on the real bottom edge. In the home-screen app, iPhone sometimes reports a screen shorter than it is
+   (often after the keyboard closes), which leaves the tabs floating above an empty strip. Measure the real
+   screen and push the bottom of the layout down by the difference. */
+function fixBottom() {
+  window.scrollTo(0, 0);
+  let gap = 0;
+  if (navigator.standalone) {
+    const land = window.matchMedia('(orientation: landscape)').matches;
+    const fullH = land ? Math.min(screen.width, screen.height) : Math.max(screen.width, screen.height);
+    gap = Math.max(0, Math.round(fullH - window.innerHeight));
+    if (gap > fullH * 0.4) gap = 0; // a reading that far off is not this bug; leave the layout alone
+  }
+  document.documentElement.style.setProperty('--bFix', -gap + 'px');
+  map.invalidateSize();
+}
+['resize', 'orientationchange', 'pageshow'].forEach(t => window.addEventListener(t, () => setTimeout(fixBottom, 60)));
+window.visualViewport?.addEventListener('resize', () => setTimeout(fixBottom, 60));
+document.addEventListener('focusout', e => { if (e.target.matches('input, textarea, select')) setTimeout(fixBottom, 250); });
+fixBottom();
 
 /* ---------- boot ---------- */
 setBase(S.base);

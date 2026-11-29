@@ -1,11 +1,13 @@
 :root{
   --bg:#121614; --panel:#1b211e; --panel2:#232b27; --line:#2f3934; --ink:#f1f4f0; --mute:#9aa69f;
   --accent:#f26b1d; --accent-ink:#1a0d04; --yellow:#ffd400; --blue:#3b9cf5; --red:#ef5350; --green:#66cc88;
-  --navh:62px; --safeT:env(safe-area-inset-top); --safeB:env(safe-area-inset-bottom);
+  --navh:62px; --safeT:env(safe-area-inset-top); --safeB:env(safe-area-inset-bottom); --bFix:0px;
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:15px/1.38 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;overflow:hidden}
+html,body{margin:0;height:100%;touch-action:manipulation;-webkit-text-size-adjust:100%;background:var(--bg);color:var(--ink);font:15px/1.38 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;overflow:hidden}
 button,select,input,textarea{font:inherit;color:inherit}
+/* iPhone zooms the whole page when you tap a text box with text under 16px, so none are smaller. */
+input,select,textarea{font-size:16px!important}
 input,select,textarea{background:#0f1311;border:1px solid var(--line);border-radius:10px;padding:9px 11px;width:100%}
 select{width:auto}
 a{color:#8cc8ff;text-decoration:none}
@@ -25,8 +27,8 @@ h3{margin:0 0 8px;font-size:15px;font-weight:650}
 .badge{font-size:10.5px;padding:2px 6px;border-radius:6px;background:#3a2a12;color:#ffb070;margin-left:6px;vertical-align:2px;font-weight:600}
 
 /* map */
-#map{position:fixed;inset:0;bottom:calc(var(--navh) + var(--safeB));background:#0b0f0d}
-#mapUI{position:fixed;inset:0;bottom:calc(var(--navh) + var(--safeB));pointer-events:none;z-index:1000}
+#map{position:fixed;inset:0;bottom:calc(var(--navh) + var(--safeB) + var(--bFix));background:#0b0f0d}
+#mapUI{position:fixed;inset:0;bottom:calc(var(--navh) + var(--safeB) + var(--bFix));pointer-events:none;z-index:1000}
 #mapUI>*{pointer-events:auto}
 #top{position:absolute;left:10px;right:10px;top:calc(var(--safeT) + 10px);display:flex;gap:10px;align-items:center;border-radius:16px;padding:8px 12px;cursor:pointer}
 #topArrow{width:46px;height:46px;flex:none}
@@ -66,21 +68,21 @@ table.attrs td{border-top:1px solid var(--line);padding:3px 4px;vertical-align:t
 table.attrs td:first-child{color:var(--mute);width:40%}
 
 /* popovers */
-.sheet-pop{position:fixed;left:10px;right:10px;bottom:calc(var(--navh) + var(--safeB) + 12px);z-index:1200;background:var(--bg);border:1px solid var(--line);border-radius:18px;padding:14px;display:none;box-shadow:0 10px 30px #000a}
+.sheet-pop{position:fixed;left:10px;right:10px;bottom:calc(var(--navh) + var(--safeB) + var(--bFix) + 12px);z-index:1200;background:var(--bg);border:1px solid var(--line);border-radius:18px;padding:14px;display:none;box-shadow:0 10px 30px #000a}
 .pop-title{font-weight:650;margin:0 0 10px}
 .seg{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .seg button{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:9px 6px;cursor:pointer;font-size:13.5px}
 .seg button.on{border-color:var(--accent);color:var(--accent);font-weight:650}
 .tog{display:flex;align-items:center;justify-content:space-between;padding:7px 2px;border-top:1px solid var(--line)}
 .tog input[type=checkbox]{width:22px;height:22px;accent-color:var(--accent)}
-#cross{position:fixed;left:50%;top:calc((100% - var(--navh) - var(--safeB)) / 2);width:44px;height:44px;margin:-22px 0 0 -22px;z-index:1100;pointer-events:none;display:none}
+#cross{position:fixed;left:50%;top:calc((100% - var(--navh) - var(--safeB) - var(--bFix)) / 2);width:44px;height:44px;margin:-22px 0 0 -22px;z-index:1100;pointer-events:none;display:none}
 #typeGrid{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;max-height:34vh;overflow:auto}
 .tcell{display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 0;border-radius:10px;border:1px solid transparent;cursor:pointer;font-size:10.5px;color:var(--mute)}
 .tcell svg{width:28px;height:36px}
 .tcell.on{border-color:var(--accent);color:var(--ink);background:var(--panel2)}
 
 /* pages */
-.page{position:fixed;inset:0;bottom:calc(var(--navh) + var(--safeB));z-index:1300;background:var(--bg);display:none;flex-direction:column}
+.page{position:fixed;inset:0;bottom:calc(var(--navh) + var(--safeB) + var(--bFix));z-index:1300;background:var(--bg);display:none;flex-direction:column}
 .page.on{display:flex}
 .ph{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:calc(var(--safeT) + 14px) 16px 10px;border-bottom:1px solid var(--line)}
 .ph h1{margin:0;font-size:24px;font-weight:750;letter-spacing:-.3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -90,7 +92,7 @@ table.attrs td:first-child{color:var(--mute);width:40%}
 .filters select{flex:1;min-width:0;font-size:13.5px;padding:8px}
 
 /* nav */
-#nav{position:fixed;left:0;right:0;bottom:0;height:calc(var(--navh) + var(--safeB));padding-bottom:var(--safeB);display:flex;background:#0e1210;border-top:1px solid var(--line);z-index:1400}
+#nav{position:fixed;left:0;right:0;bottom:var(--bFix);height:calc(var(--navh) + var(--safeB));padding-bottom:var(--safeB);display:flex;background:#0e1210;border-top:1px solid var(--line);z-index:1400}
 #nav button{flex:1;background:none;border:0;color:var(--mute);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:11px;cursor:pointer}
 #nav svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
 #nav button.on{color:var(--accent)}
