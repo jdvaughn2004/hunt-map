@@ -1414,12 +1414,24 @@ async function checkUpdate(manual) {
 }
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   const hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener('message', e => { if (e.data?.type === 'version') $('#appVer').textContent = e.data.version; });
+  // Updates that land right at launch reload silently, so say so on the next screen: every phone hears about every update.
+  // Only the first answer on each screen is the version actually running; later ones are a new version still waiting for a reload.
+  let verChecked = false;
+  navigator.serviceWorker.addEventListener('message', e => { if (e.data?.type !== 'version') return;
+    const v = e.data.version; $('#appVer').textContent = v;
+    if (verChecked) return; verChecked = true;
+    const seen = ls.get('seenVer', null);
+    if (seen && seen !== v) setTimeout(() => toast(`✨ Hunt Map updated to ${v}`, 4000), 1500);
+    ls.set('seenVer', v); });
   const bootAt = Date.now();
   // A new version that arrives while the app is still opening reloads straight away; later ones ask first.
   navigator.serviceWorker.addEventListener('controllerchange', () => { askVersion(); if (!hadController) return; if (Date.now() - bootAt < 10000) location.reload(); else $('#updBar').style.display = 'flex'; });
   navigator.serviceWorker.register('sw.js', {updateViaCache: 'none'}).then(r => { swReg = r; askVersion(); checkUpdate(false); }).catch(() => {});
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkUpdate(false); checkParcelUpdates(); } });
+  // A home-screen app coming back from the background doesn't always fire the event above.
+  window.addEventListener('pageshow', () => checkUpdate(false));
+  window.addEventListener('focus', () => checkUpdate(false));
+  window.addEventListener('online', () => checkUpdate(false));
   setInterval(() => checkUpdate(false), 30 * 60000);
 }
 $('#bReload').onclick = () => location.reload();
