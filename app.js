@@ -486,14 +486,18 @@ function initLive(src) {
 }
 PARCEL_SOURCES.forEach(initLive);
 const allParcels = () => liveIndex.concat(fileIndex);
+function toFeat(src, f, cached) {
+  if (!f.geometry || !/Polygon/.test(f.geometry.type)) return null;
+  const id = f.id ?? (src.oid && f.properties?.[src.oid]) ?? f.properties?.OBJECTID ?? f.properties?.FID;
+  if (id == null) return null;
+  return {type: 'Feature', id, geometry: f.geometry, properties: cached ? f.properties : Object.assign(src.map(f.properties || {}), {Source: `${src.name} · ${src.by}`})};
+}
 function addLive(src, feats, cached) {
   const st = LIVE[src.id], fresh = [];
   for (const f of feats || []) {
-    if (!f.geometry || !/Polygon/.test(f.geometry.type)) continue;
-    const id = f.id ?? (src.oid && f.properties?.[src.oid]) ?? f.properties?.OBJECTID ?? f.properties?.FID;
-    if (id == null || st.feat.has(id)) continue;
-    const nf = {type: 'Feature', id, geometry: f.geometry, properties: cached ? f.properties : Object.assign(src.map(f.properties || {}), {Source: `${src.name} · ${src.by}`})};
-    st.feat.set(id, nf); fresh.push(nf);
+    const nf = toFeat(src, f, cached);
+    if (!nf || st.feat.has(nf.id)) continue;
+    st.feat.set(nf.id, nf); fresh.push(nf);
   }
   if (fresh.length) { st.layer.addData(fresh); updateParcelHere(); scheduleOwnerLabels(); }
   return fresh.length;
@@ -501,7 +505,7 @@ function addLive(src, feats, cached) {
 const saveLiveT = {};
 function saveLive(src) {
   clearTimeout(saveLiveT[src.id]);
-  saveLiveT[src.id] = setTimeout(() => { const st = LIVE[src.id]; kvSet('live:' + src.id, {features: [...st.feat.values()], cells: [...st.cells], done: st.done}).catch(() => {}); }, 1500);
+  saveLiveT[src.id] = setTimeout(() => { const st = LIVE[src.id]; kvSet('live:' + src.id, {features: [...st.feat.values()], cells: [...st.cells], done: st.done, ver: st.ver || null, url: st.url || src.url, savedAt: st.savedAt || Date.now()}).catch(() => {}); }, 1500);
 }
 const qGeo = (src, extra) => `${src.url}/query?outFields=${src.fields}&outSR=4326&f=${src.kind === 'json' ? 'json' : 'geojson'}&geometryPrecision=6&maxAllowableOffset=0.000004&resultRecordCount=2000${extra}`;
 // Older map services only speak Esri JSON. Esri marks outer rings clockwise and holes counter-clockwise.
@@ -515,12 +519,12 @@ function esriToGeo(j, oid) {
     return {type: 'Feature', id: a[oid] ?? a.OBJECTID ?? a.FID, properties: a, geometry: polys.length === 1 ? {type: 'Polygon', coordinates: polys[0]} : {type: 'MultiPolygon', coordinates: polys}};
   }).filter(Boolean);
 }
-async function fetchAll(src, extra, onPage) {
-  let off = 0;
+async function fetchAll(src, extra, onPage, sink) {
+  let off = 0; sink = sink || (fs => addLive(src, fs));
   for (let guard = 0; guard < 300; guard++) {
     const r = await fetch(qGeo(src, extra + `&resultOffset=${off}`)); if (!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json(); if (j.error) throw new Error(j.error.message || 'service error');
-    const fs = src.kind === 'json' ? esriToGeo(j, src.oid) : (j.features || []); addLive(src, fs); off += fs.length; onPage && onPage(off);
+    const fs = src.kind === 'json' ? esriToGeo(j, src.oid) : (j.features || []); sink(fs); off += fs.length; onPage && onPage(off);
     if (!fs.length || !(j.exceededTransferLimit || j.properties?.exceededTransferLimit)) break;
   }
 }
@@ -531,7 +535,7 @@ async function loadLiveParcels() {
   const b = map.getBounds().pad(0.1), z = map.getZoom();
   for (const src of PARCEL_SOURCES) {
     const st = LIVE[src.id];
-    if (st.done || z < src.minZoom || !bboxHits(b, src.bbox)) continue;
+    if (st.done || st.refreshing || z < src.minZoom || !bboxHits(b, src.bbox)) continue;
     const c = src.cell, cells = [];
     for (let x = Math.floor(b.getWest() / c); x <= Math.floor(b.getEast() / c); x++)
       for (let y = Math.floor(b.getSouth() / c); y <= Math.floor(b.getNorth() / c); y++) {
@@ -546,12 +550,64 @@ async function loadLiveParcels() {
     }
   }
 }
+/* ---------- automatic updates of saved property data ----------
+   When a county posts newer parcel data (the map service's last-edit date moves forward, or the catalog
+   points the county at a new layer), download it in the background and swap it in. The old copy stays
+   on the phone until the new one has fully arrived, so a dropped signal never leaves you with nothing. */
+const UPD_EVERY = 12 * 3600e3, UPD_RETRY = 3600e3, UPD_NO_DATE = 90 * 86400e3;
+async function remoteVersion(src) {
+  const r = await fetch(src.url + '?f=json'); if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json(); if (j.error) throw new Error(j.error.message || 'service error');
+  const ei = j.editingInfo || {};
+  return ei.dataLastEditDate || ei.lastEditDate || null;
+}
+async function refreshSource(src, ver) {
+  const st = LIVE[src.id], fresh = new Map(), sink = fs => fs.forEach(f => { const nf = toFeat(src, f); if (nf) fresh.set(nf.id, nf); });
+  st.refreshing = true; renderSources();
+  try {
+    if (st.done) await fetchAll(src, '&where=1%3D1', null, sink);
+    else {
+      const keys = [...st.cells], c = src.cell; let i = 0;
+      const worker = async () => { while (i < keys.length) { const [x, y] = keys[i++].split(',').map(Number);
+        await fetchAll(src, `&geometry=${[x*c, y*c, (x+1)*c, (y+1)*c].join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects`, null, sink); } };
+      await Promise.all([worker(), worker(), worker()]);
+    }
+    if (!fresh.size) throw new Error('no parcels came back');
+    st.layer.clearLayers();
+    for (let k = liveIndex.length - 1; k >= 0; k--) if (liveIndex[k].src === src.id) liveIndex.splice(k, 1);
+    st.feat = fresh; st.layer.addData([...fresh.values()]);
+    Object.assign(st, {ver, url: src.url, savedAt: Date.now()}); saveLive(src);
+    updateParcelHere(); scheduleOwnerLabels();
+    toast(`${src.name}: newer property data saved`, 3500);
+    return true;
+  } catch (e) { return false; }
+  finally { st.refreshing = false; renderSources(); }
+}
+let updRunning = false;
+async function checkParcelUpdates() {
+  if (updRunning || !navigator.onLine) return; updRunning = true;
+  try {
+    const chk = ls.get('updChk', {}), now = Date.now();
+    for (const src of PARCEL_SOURCES) {
+      const st = LIVE[src.id];
+      if (!st || !st.feat.size || st.refreshing || now - (chk[src.id] || 0) < UPD_EVERY) continue;
+      let ver = null; try { ver = await remoteVersion(src); } catch (e) { chk[src.id] = now - UPD_EVERY + UPD_RETRY; continue; }
+      const known = st.ver || (st.url ? null : src.edited) || null; // saves from before this feature: compare with the catalog's date
+      const stale = (st.url && st.url !== src.url) || (ver && known && ver > known) || (!ver && st.savedAt && now - st.savedAt > UPD_NO_DATE);
+      if (stale) { if (!(await refreshSource(src, ver))) { chk[src.id] = now - UPD_EVERY + UPD_RETRY; continue; } }
+      else if (ver && st.ver !== ver) { Object.assign(st, {ver, url: src.url, savedAt: st.savedAt || now}); saveLive(src); }
+      chk[src.id] = now; ls.set('updChk', chk);
+    }
+    ls.set('updChk', chk);
+  } finally { updRunning = false; }
+}
 async function saveCounty(src, btn) {
   if (!navigator.onLine) return toast('Needs signal');
   btn.disabled = true;
   try {
+    const ver = await remoteVersion(src).catch(() => null);
     await fetchAll(src, '&where=1%3D1', n => btn.textContent = `Saving… ${n.toLocaleString()}`);
-    LIVE[src.id].done = true; saveLive(src); toast(`${src.name} saved for offline`);
+    Object.assign(LIVE[src.id], {done: true, ver, url: src.url, savedAt: Date.now()}); saveLive(src); toast(`${src.name} saved for offline`);
   } catch (e) { toast('Download stopped: ' + e.message); }
   btn.disabled = false; renderSources();
 }
@@ -564,7 +620,7 @@ function renderSources() {
   const row = src => { const st = LIVE[src.id];
     return `<div class="camrow" style="cursor:default;padding:9px 10px"><div class="grow"><div class="nm">${esc(src.name)}${src === hereSrc ? ' <span class="badge" style="background:#1d3a2a;color:#9be3b5">ON MAP</span>' : ''}</div>
       <div class="small muted">by ${esc(src.by)}${src.edited ? ' · updated ' + new Date(src.edited).toLocaleDateString([], {month: 'short', year: 'numeric'}) : ''}${src.f && !src.f.owner ? ' · lines only' : ''}</div>
-      <div class="small">${st.feat.size.toLocaleString()} parcels on this phone${st.done ? ' · <span class="good">whole county saved ✔</span>' : ''}</div></div>
+      <div class="small">${st.feat.size.toLocaleString()} parcels on this phone${st.done ? ' · <span class="good">whole county saved ✔</span>' : ''}${st.refreshing ? ' · <span class="warn">downloading newer data…</span>' : st.feat.size ? '<br><span class="muted">Updates itself when the county posts new data</span>' : ''}</div></div>
       <div style="display:flex;flex-direction:column;gap:6px">${src.download && !st.done ? `<button class="btn sm" data-save="${src.id}">Save county</button>` : ''}${src.custom ? `<button class="btn sm" data-rm="${src.id}">Remove</button>` : ''}</div></div>`; };
   box.innerHTML = (here && !hereSrc ? `<div class="small warn">The map is on ${esc(here.n)} County, which has no free property lines yet. Try "Find another layer" below, or load a county file.</div>` : '') +
     (show.length ? show.map(row).join('') : '<div class="small muted">Nothing saved yet. Pan to your land and zoom in.</div>');
@@ -1186,12 +1242,13 @@ $('#fImport').onchange = async e => {
   } catch (err) { toast('That file is not a Hunt Map backup'); }
 };
 
-/* ---------- map search: counties and owner names, with suggestions ---------- */
+/* ---------- map search: counties, owner names and addresses, with suggestions ---------- */
 const sq = $('#q'), sugg = $('#sugg');
-let suggT = null, suggSeq = 0, suggOwners = [];
+let suggT = null, suggSeq = 0, suggOwners = [], geoHits = [], geoMarker = null;
 const srcForCounty = c => PARCEL_SOURCES.find(s => s.counties && s.counties.includes(c.n));
 function hideSugg() { sugg.style.display = 'none'; sugg.innerHTML = ''; }
 function suggRow(icon, main, sub, data) { return `<div class="sg" ${data}><span class="sgi">${icon}</span><div class="grow"><div class="nm">${main}</div>${sub ? `<div class="small muted">${sub}</div>` : ''}</div></div>`; }
+const looksLikeAddress = q => /^\d+[a-z]?\s+\S/i.test(q.trim());
 function renderSugg(local, remote, loading) {
   const q = sq.value.trim(); if (q.length < 2) return hideSugg();
   let h = '';
@@ -1199,36 +1256,50 @@ function renderSugg(local, remote, loading) {
   const cs = GA.filter(c => c.n.toLowerCase().startsWith(ql)).concat(GA.filter(c => !c.n.toLowerCase().startsWith(ql) && c.n.toLowerCase().includes(ql))).slice(0, 4);
   if (cs.length) h += '<div class="sgh">Counties</div>' + cs.map(c => { const src = srcForCounty(c);
     return suggRow('📍', esc(c.n) + ' County', src ? (src.f.owner ? 'Property lines + owner names' : 'Property lines only') : 'No free property lines yet', `data-county="${c.fips}"`); }).join('');
-  if (local.length) h += '<div class="sgh">Owners on loaded parcels</div>' + local.map((x, i) => suggRow('🏠', esc(x.s.owner), [x.s.acres != null ? esc(x.s.acres) + ' ac' : '', esc(x.s.id || '')].filter(Boolean).join(' · '), `data-local="${i}"`)).join('');
-  if (remote.length) h += '<div class="sgh">Owners nearby</div>' + remote.map((x, i) => suggRow('🔎', esc(x.owner), [esc(x.county), x.acres != null ? esc(x.acres) + ' ac' : '', esc(x.pid || '')].filter(Boolean).join(' · '), `data-remote="${i}"`)).join('');
-  if (loading) h += '<div class="sgh">Searching owners nearby…</div>';
+  const geoRow = q.length >= 4 && navigator.onLine ? '<div class="sgh">Any address</div>' + suggRow('📫', 'Find address: ' + esc(q), 'Street address lookup · © OpenStreetMap', 'data-geo="1"') : '';
+  if (looksLikeAddress(q)) h = geoRow + h;
+  if (local.length) h += '<div class="sgh">On loaded parcels</div>' + local.map((x, i) => x.byAddr
+    ? suggRow('🏡', esc(x.s.addr), [esc(x.s.owner), x.s.acres != null ? esc(x.s.acres) + ' ac' : ''].filter(Boolean).join(' · '), `data-local="${i}" data-addr="1"`)
+    : suggRow('🏠', esc(x.s.owner), [x.s.acres != null ? esc(x.s.acres) + ' ac' : '', esc(x.s.id || '')].filter(Boolean).join(' · '), `data-local="${i}"`)).join('');
+  if (remote.length) h += '<div class="sgh">Parcels nearby</div>' + remote.map((x, i) => x.byAddr
+    ? suggRow('🏡', esc(x.addr), [esc(x.owner), esc(x.county), x.acres != null ? esc(x.acres) + ' ac' : ''].filter(Boolean).join(' · '), `data-remote="${i}" data-addr="1"`)
+    : suggRow('🔎', esc(x.owner), [esc(x.county), x.acres != null ? esc(x.acres) + ' ac' : '', esc(x.pid || '')].filter(Boolean).join(' · '), `data-remote="${i}"`)).join('');
+  if (loading) h += '<div class="sgh">Searching parcels nearby…</div>';
+  if (!looksLikeAddress(q)) h += geoRow;
   if (!h) h = '<div class="sgh">No matches</div>';
   sugg.innerHTML = h; sugg.style.display = 'block';
   sugg.querySelectorAll('[data-county]').forEach(el => el.onclick = () => goCounty(GA.find(c => c.fips === el.dataset.county)));
   sugg.querySelectorAll('[data-local]').forEach(el => el.onclick = () => { const x = local[+el.dataset.local]; doneSearch(); map.fitBounds(x.l.getBounds(), {maxZoom: 17}); setTimeout(() => x.l.openPopup(x.l.getBounds().getCenter()), 350); });
   sugg.querySelectorAll('[data-remote]').forEach(el => el.onclick = () => goRemote(remote[+el.dataset.remote]));
+  sugg.querySelectorAll('[data-geo]').forEach(el => el.onclick = () => findAddress(q));
 }
 function localOwnerHits(ql) {
   const out = [], seen = new Set();
-  for (const x of allParcels()) { const s = parcelSummary(x.f); if (s.owner && s.owner.toLowerCase().includes(ql) && !seen.has(s.owner + s.id)) { seen.add(s.owner + s.id); out.push({x, s, l: x.l}); if (out.length >= 5) break; } }
+  for (const x of allParcels()) {
+    const s = parcelSummary(x.f), byOwner = s.owner && s.owner.toLowerCase().includes(ql), byAddr = !byOwner && s.addr && String(s.addr).toLowerCase().includes(ql);
+    if ((byOwner || byAddr) && !seen.has(s.owner + s.id)) { seen.add(s.owner + s.id); out.push({x, s, l: x.l, byAddr}); if (out.length >= 5) break; }
+  }
   return out;
 }
 // Ask the county servers near the map for owners matching the text (works for parcels you haven't loaded yet).
 async function remoteOwnerHits(q, seq) {
   if (!navigator.onLine) return [];
   const c = map.getCenter(), b = map.getBounds().pad(0.6);
-  const srcs = PARCEL_SOURCES.filter(src => src.f && src.f.owner && bboxHits(b, src.bbox))
+  const srcs = PARCEL_SOURCES.filter(src => src.f && (src.f.owner || src.f.addr) && bboxHits(b, src.bbox))
     .sort((a, z) => Math.hypot((a.bbox[0] + a.bbox[2]) / 2 - c.lng, (a.bbox[1] + a.bbox[3]) / 2 - c.lat) - Math.hypot((z.bbox[0] + z.bbox[2]) / 2 - c.lng, (z.bbox[1] + z.bbox[3]) / 2 - c.lat)).slice(0, 5);
   const like = q.toUpperCase().replace(/'/g, "''").replace(/[%_]/g, '');
   const res = await Promise.all(srcs.map(async src => {
     try {
-      const flds = [src.oid || 'OBJECTID', src.f.owner, src.f.acres, src.f.id].filter(Boolean).join(',');
-      const u = `${src.url}/query?where=${encodeURIComponent(`UPPER(${src.f.owner}) LIKE '%${like}%'`)}&outFields=${encodeURIComponent(flds)}&returnGeometry=false&resultRecordCount=6&f=json`;
+      const flds = [src.oid || 'OBJECTID', src.f.owner, src.f.acres, src.f.id, src.f.addr].filter(Boolean).join(',');
+      const where = [src.f.owner, src.f.addr].filter(Boolean).map(f => `UPPER(${f}) LIKE '%${like}%'`).join(' OR ');
+      const u = `${src.url}/query?where=${encodeURIComponent(where)}&outFields=${encodeURIComponent(flds)}&returnGeometry=false&resultRecordCount=6&f=json`;
       const j = await fetch(u).then(r => r.json());
-      return (j.features || []).map(ft => ({src, oid: ft.attributes[src.oid || 'OBJECTID'], owner: clean(ft.attributes[src.f.owner]), acres: src.f.acres ? ft.attributes[src.f.acres] : null, pid: src.f.id ? clean(ft.attributes[src.f.id]) : null, county: src.name}));
+      return (j.features || []).map(ft => { const a = ft.attributes, owner = src.f.owner ? clean(a[src.f.owner]) : null, addr = src.f.addr ? clean(a[src.f.addr]) : null;
+        return {src, oid: a[src.oid || 'OBJECTID'], owner: owner || '(owner not in this free data)', addr, byAddr: !!addr && !(owner && owner.toUpperCase().includes(like)) && addr.toUpperCase().includes(like),
+          acres: src.f.acres ? a[src.f.acres] : null, pid: src.f.id ? clean(a[src.f.id]) : null, county: src.name}; });
     } catch (e) { return []; }
   }));
-  return seq === suggSeq ? res.flat().filter(x => x.owner).slice(0, 10) : null;
+  return seq === suggSeq ? res.flat().filter(x => x.owner || x.addr).slice(0, 10) : null;
 }
 sq.addEventListener('input', () => {
   const q = sq.value.trim(), ql = q.toLowerCase(), seq = ++suggSeq;
@@ -1241,7 +1312,7 @@ sq.addEventListener('input', () => {
     suggOwners = r; renderSugg(local, r, false); } }, 400);
 });
 sq.addEventListener('focus', () => { if (sq.value.trim().length >= 2) sq.dispatchEvent(new Event('input')); });
-sq.addEventListener('keydown', e => { if (e.key === 'Enter') { const first = sugg.querySelector('.sg'); if (first) first.click(); } if (e.key === 'Escape') doneSearch(); });
+sq.addEventListener('keydown', e => { if (e.key === 'Enter') { const q = sq.value.trim(); if (looksLikeAddress(q)) { const mine = sugg.querySelector('[data-addr]'); if (mine) { mine.click(); return; } if (navigator.onLine) { findAddress(q); return; } } const first = sugg.querySelector('.sg'); if (first) first.click(); } if (e.key === 'Escape') doneSearch(); });
 $('#qClear').onclick = () => { sq.value = ''; hideSugg(); sq.blur(); };
 map.on('click', () => { hideSugg(); sq.blur(); });
 function doneSearch() { hideSugg(); sq.blur(); }
@@ -1252,7 +1323,7 @@ function goCounty(c) {
   toast(src ? `${c.n} County: zoom in to see property lines` : `${c.n} County has no free property lines yet. See More → County property lines.`, 3500);
 }
 async function goRemote(x) {
-  doneSearch(); sq.value = x.owner;
+  doneSearch(); sq.value = x.byAddr ? x.addr : x.owner;
   try {
     const u = `${x.src.url}/query?objectIds=${x.oid}&outFields=*&outSR=4326&f=${x.src.kind === 'json' ? 'json' : 'geojson'}`;
     const j = await fetch(u).then(r => r.json());
@@ -1263,6 +1334,44 @@ async function goRemote(x) {
     if (hit) { map.fitBounds(hit.l.getBounds(), {maxZoom: 17}); setTimeout(() => hit.l.openPopup(hit.l.getBounds().getCenter()), 400); }
     else toast('Could not load that parcel');
   } catch (e) { toast('Could not load that parcel'); }
+}
+
+/* Any street address: OpenStreetMap's Nominatim. Its rules allow a search when you ask (not on every keystroke),
+   so it runs only when you tap "Find address" or press Enter. Results lean toward the area on screen and Georgia. */
+async function findAddress(q) {
+  if (!navigator.onLine) return toast('Address lookup needs signal');
+  sugg.innerHTML = '<div class="sgh">Looking up address…</div>'; sugg.style.display = 'block';
+  const c = map.getCenter(), d = 1.5, hasState = /\b(ga|georgia|al|fl|sc|nc|tn|\d{5})\b/i.test(q);
+  const u = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&countrycodes=us&q=' + encodeURIComponent(hasState ? q : q + ', Georgia') +
+    `&viewbox=${c.lng - d},${c.lat + d},${c.lng + d},${c.lat - d}`;
+  let res = [];
+  try { const r = await fetch(u + '&accept-language=en'); if (!r.ok) throw new Error('HTTP ' + r.status); res = await r.json(); }
+  catch (e) { sugg.innerHTML = '<div class="sgh">Address lookup failed. Try again in a moment.</div>'; return; }
+  geoHits = (res || []).filter(x => isFinite(+x.lat) && isFinite(+x.lon));
+  if (!geoHits.length) { sugg.innerHTML = '<div class="sgh">No address found. Try adding the town, e.g. "123 Main St, Danville"</div>'; return; }
+  if (geoHits.length === 1) return goAddress(geoHits[0]);
+  sugg.innerHTML = '<div class="sgh">Addresses · © OpenStreetMap</div>' + geoHits.map((x, i) => {
+    const [main, ...rest] = addrParts(x);
+    return suggRow('📫', esc(main), esc(rest.slice(0, 3).join(', ')), `data-geoi="${i}"`);
+  }).join('');
+  sugg.querySelectorAll('[data-geoi]').forEach(el => el.onclick = () => goAddress(geoHits[+el.dataset.geoi]));
+}
+// Nominatim writes "1450, Deer Run Road, ...": put the house number back with its street.
+function addrParts(x) { const p = String(x.display_name).split(', '); if (p.length > 1 && /^\d+[a-z]?$/i.test(p[0])) p.splice(0, 2, p[0] + ' ' + p[1]); return p; }
+function goAddress(x) {
+  doneSearch(); const ll = [+x.lat, +x.lon], label = addrParts(x).slice(0, 2).join(', ');
+  sq.value = label;
+  if (geoMarker) map.removeLayer(geoMarker);
+  geoMarker = L.circleMarker(ll, {radius: 9, color: '#fff', weight: 3, fillColor: '#3b9cf5', fillOpacity: 1}).addTo(map).bindPopup(`<b>📫 ${esc(label)}</b>`);
+  map.setView(ll, 17);
+  // Open the property at that spot once its lines have loaded; otherwise just show the address pin.
+  let tries = 0;
+  const look = () => {
+    const hit = allParcels().find(e => inGeom([ll[1], ll[0]], e.f.geometry));
+    if (hit) return hit.l.openPopup(ll);
+    if (++tries < 8) setTimeout(look, 600); else geoMarker.openPopup();
+  };
+  setTimeout(look, 500);
 }
 
 /* ---------- navigation ---------- */
@@ -1290,7 +1399,7 @@ $('#chkOwners').onchange = e => { S.ownerLabels = e.target.checked; ls.set('owne
 $('#labelMinAc').onchange = e => { S.labelMinAc = +e.target.value; ls.set('labelMinAc', S.labelMinAc); scheduleOwnerLabels(); };
 $('#chkLabels').onchange = e => { S.showLabels = e.target.checked; ls.set('showLabels', S.showLabels); map.fire('zoomend'); };
 $('#coneLen').onchange = e => { S.coneLen = +e.target.value; ls.set('coneLen', S.coneLen); drawCone(); };
-window.addEventListener('online', () => { loadLiveParcels(); syncOfflineUnderlay(); renderTop(); refreshWx(false); enrichWeather(); });
+window.addEventListener('online', () => { loadLiveParcels(); checkParcelUpdates(); syncOfflineUnderlay(); renderTop(); refreshWx(false); enrichWeather(); });
 window.addEventListener('offline', () => { syncOfflineUnderlay(); renderWx(); toast('No signal: using saved map and data'); });
 
 /* ---------- updates ---------- */
@@ -1308,7 +1417,7 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
   // A new version that arrives while the app is still opening reloads straight away; later ones ask first.
   navigator.serviceWorker.addEventListener('controllerchange', () => { askVersion(); if (!hadController) return; if (Date.now() - bootAt < 10000) location.reload(); else $('#updBar').style.display = 'flex'; });
   navigator.serviceWorker.register('sw.js', {updateViaCache: 'none'}).then(r => { swReg = r; askVersion(); checkUpdate(false); }).catch(() => {});
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkUpdate(false); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkUpdate(false); checkParcelUpdates(); } });
   setInterval(() => checkUpdate(false), 30 * 60000);
 }
 $('#bReload').onclick = () => location.reload();
@@ -1322,9 +1431,9 @@ kvGet('parcels').then(v => { if (Array.isArray(v)) S.parcelSets = v; buildParcel
 Promise.all(PARCEL_SOURCES.map(src => kvGet('live:' + src.id).then(async v => {
     const old = Object.keys(LEGACY).find(k => LEGACY[k] === src.fips && src.url.endsWith(LEGACY_URL[k]));
     if (!v && old) v = await kvGet('live:' + old).catch(() => null); // carry over parcels saved by earlier versions
-    if (v) { addLive(src, v.features, true); (v.cells || []).forEach(c => LIVE[src.id].cells.add(c)); LIVE[src.id].done = !!v.done; }
+    if (v) { addLive(src, v.features, true); (v.cells || []).forEach(c => LIVE[src.id].cells.add(c)); Object.assign(LIVE[src.id], {done: !!v.done, ver: v.ver || null, url: v.url || null, savedAt: v.savedAt || 0}); }
   }).catch(() => {})))
-  .then(() => { loadLiveParcels(); zoomHint(); });
+  .then(() => { loadLiveParcels(); zoomHint(); setTimeout(checkParcelUpdates, 8000); });
 photosAll().then(ps => { S.photos = ps || []; enrichWeather(); }).catch(() => {});
 startGPS();
 if (!S.wx || Date.now() - S.wx.fetchedAt > 45 * 60000) refreshWx(false);
