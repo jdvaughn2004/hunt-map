@@ -144,7 +144,149 @@ const BASES = {
   usgs:    {name:'USGS Aerial',  layers:[['usgsImg', 16]], note:'Lower detail, but this is the map that is saved for offline use.'},
 };
 const view = ls.get('view', {c: [32.606, -83.245], z: 15});
-const map = L.map('map', {zoomControl: false, preferCanvas: true, maxZoom: 21, zoomSnap: 0.5, wheelPxPerZoomLevel: 90}).setView(view.c, view.z);
+/* The map sits in a square as wide as the screen's diagonal, centered on the screen, so it can be
+   turned to any angle without bare corners. #map is the visible window; #mapInner is what turns. */
+const mapOuter = $('#map'), mapEl = document.createElement('div');
+mapEl.id = 'mapInner'; mapOuter.appendChild(mapEl);
+function sizeMapInner() {
+  const d = Math.ceil(Math.hypot(mapOuter.clientWidth, mapOuter.clientHeight)) + 2;
+  Object.assign(mapEl.style, {width: d + 'px', height: d + 'px', marginLeft: -d / 2 + 'px', marginTop: -d / 2 + 'px'});
+}
+sizeMapInner();
+const map = L.map(mapEl, {zoomControl: false, preferCanvas: true, maxZoom: 21, zoomSnap: 0.5, wheelPxPerZoomLevel: 90,
+  dragging: false, touchZoom: false}).setView(view.c, view.z); // finger pan/pinch/twist are handled below
+// The attribution has to stay readable on the visible screen, not in a corner of the bigger turning square.
+mapOuter.appendChild(map.attributionControl.getContainer()); map.attributionControl.getContainer().classList.add('attr-fixed');
+
+/* ---------- turning the map: one finger pans, two fingers pinch-zoom and twist ---------- */
+let mapRot = 0; // degrees clockwise from north-up
+const D2R = Math.PI / 180;
+// How much bigger the turning square is than the screen, per side; used so fitting and popups aim at the visible part.
+const extraPad = () => { const s = map.getSize(); return L.point(Math.max(0, (s.x - mapOuter.clientWidth) / 2), Math.max(0, (s.y - mapOuter.clientHeight) / 2)); };
+function setRot(deg) {
+  mapRot = ((deg % 360) + 540) % 360 - 180;
+  document.documentElement.style.setProperty('--rot', mapRot + 'deg');
+  const ta = $('#topArrow'); if (ta) ta.style.transform = mapRot ? `rotate(${mapRot}deg)` : '';
+  const bn = $('#bNorth'); if (bn) { bn.style.display = Math.abs(mapRot) > 0.5 ? '' : 'none'; bn.querySelector('svg').style.transform = `rotate(${mapRot}deg)`; }
+}
+// A finger on the screen -> a point on the (possibly turned) map.
+function screenToCont(cx, cy) {
+  const r = mapOuter.getBoundingClientRect(), s = map.getSize(), a = mapRot * D2R, vx = cx - r.left - r.width / 2, vy = cy - r.top - r.height / 2;
+  return L.point(s.x / 2 + vx * Math.cos(a) + vy * Math.sin(a), s.y / 2 - vx * Math.sin(a) + vy * Math.cos(a));
+}
+map.mouseEventToContainerPoint = e => { const t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e; return screenToCont(t.clientX, t.clientY); };
+// Markers (pins, names) and popups stay upright: each turns back around its own anchor point.
+const _initIcon = L.Marker.prototype._initIcon;
+L.Marker.prototype._initIcon = function () { _initIcon.call(this); const el = this._icon;
+  if (el) { el.style.setProperty('--ox', -(parseFloat(el.style.marginLeft) || 0) + 'px'); el.style.setProperty('--oy', -(parseFloat(el.style.marginTop) || 0) + 'px'); } };
+const _popLayout = L.Popup.prototype._initLayout;
+L.Popup.prototype._initLayout = function () { _popLayout.call(this); const c = this._container, w = document.createElement('div');
+  w.className = 'popup-rot'; while (c.firstChild) w.appendChild(c.firstChild); c.appendChild(w); };
+const _fitBounds = map.fitBounds.bind(map);
+map.fitBounds = (b, o = {}) => { const ex = extraPad(), pad = L.point(o.padding || [0, 0]);
+  return _fitBounds(b, Object.assign({}, o, {padding: null, paddingTopLeft: L.point(o.paddingTopLeft || pad).add(ex), paddingBottomRight: L.point(o.paddingBottomRight || pad).add(ex)})); };
+const _adjustPan = L.Popup.prototype._adjustPan;
+L.Popup.prototype._adjustPan = function () {
+  if (mapRot) return; // turned map: fitPopupOnScreen below does this in screen terms
+  const o = this.options, tl = o.autoPanPaddingTopLeft, br = o.autoPanPaddingBottomRight, ex = extraPad(), base = L.point(o.autoPanPadding || [5, 5]);
+  o.autoPanPaddingTopLeft = L.point(tl || base).add(ex); o.autoPanPaddingBottomRight = L.point(br || base).add(ex);
+  try { return _adjustPan.apply(this, arguments); } finally { o.autoPanPaddingTopLeft = tl; o.autoPanPaddingBottomRight = br; }
+};
+
+// Slide the map so an open popup is fully on screen, measured where it really appears (works at any angle).
+function fitPopupOnScreen(popup) {
+  const el = popup && popup._container && popup._container.querySelector('.popup-rot'); if (!el || !mapRot) return;
+  const r = el.getBoundingClientRect(), v = mapOuter.getBoundingClientRect(), top = ($('#searchWrap')?.getBoundingClientRect().bottom || v.top) + 8;
+  const box = {l: v.left + 8, r: v.right - 70, t: top, b: v.bottom - 8};
+  let dx = 0, dy = 0;
+  if (r.left < box.l) dx = box.l - r.left; else if (r.right > box.r) dx = Math.max(box.r - r.right, box.l - r.left);
+  if (r.top < box.t) dy = box.t - r.top; else if (r.bottom > box.b) dy = Math.max(box.b - r.bottom, box.t - r.top);
+  if (!dx && !dy) return;
+  const a = mapRot * D2R, u = L.point(dx * Math.cos(a) + dy * Math.sin(a), -dx * Math.sin(a) + dy * Math.cos(a));
+  map.panBy(u.multiplyBy(-1), {animate: true, duration: 0.25});
+}
+map.on('popupopen', e => setTimeout(() => fitPopupOnScreen(e.popup), 60));
+const ptrs = new Map(); let gest = null, inertia = null;
+const ptsMid = ps => ({x: ps.reduce((a, p) => a + p.x, 0) / ps.length, y: ps.reduce((a, p) => a + p.y, 0) / ps.length});
+const ptsDist = ps => Math.hypot(ps[1].x - ps[0].x, ps[1].y - ps[0].y);
+const ptsAng = ps => Math.atan2(ps[1].y - ps[0].y, ps[1].x - ps[0].x) / D2R;
+const twistDiff = (a, b) => ((a - b) % 360 + 540) % 360 - 180;
+// (Re)anchor the gesture: the map spot under the fingers' midpoint stays under it from here on.
+function anchorGesture() {
+  const ps = [...ptrs.values()], m = ptsMid(ps), prev = gest;
+  gest = {ll: map.containerPointToLatLng(screenToCont(m.x, m.y)), z: map.getZoom(), rot: mapRot, n: ps.length,
+    d: ps.length > 1 ? ptsDist(ps) : 0, a: ps.length > 1 ? ptsAng(ps) : 0, twisting: false,
+    moved: prev ? prev.moved : false, zoomed: prev ? prev.zoomed : false, hist: [], cur: prev ? prev.cur : null};
+}
+function placeAt(m, z) {
+  const r = mapOuter.getBoundingClientRect(), a = mapRot * D2R, vx = m.x - r.left - r.width / 2, vy = m.y - r.top - r.height / 2;
+  const u = L.point(vx * Math.cos(a) + vy * Math.sin(a), -vx * Math.sin(a) + vy * Math.cos(a));
+  const c = map.unproject(map.project(gest.ll, z).subtract(u), z);
+  map._move(c, z, {pinch: true, round: false});
+  gest.cur = {c, z};
+}
+function endGesture() {
+  const g = gest; gest = null;
+  if (!g || !g.moved || !g.cur) return;
+  if (Math.abs(mapRot) < 4) setRot(0); // close to north: snap to it
+  const z = map._limitZoom(g.cur.z);
+  if (g.zoomed && Math.abs(z - map.getZoom()) > 1e-6 && map._zoomAnimated) map._animateZoom(g.cur.c, z, true, map.options.zoomSnap);
+  else map._moveEnd(true);
+  map.fire('dragend');
+}
+function stopInertia() { if (inertia) { cancelAnimationFrame(inertia.raf); inertia = null; endGesture(); } }
+mapOuter.addEventListener('pointerdown', e => {
+  if (e.target.closest('.leaflet-popup, .leaflet-control, .attr-fixed') || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  stopInertia();
+  if (!ptrs.size) map._stop();
+  ptrs.set(e.pointerId, {x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY});
+  anchorGesture();
+});
+window.addEventListener('pointermove', e => {
+  const p = ptrs.get(e.pointerId); if (!p || !gest) return;
+  p.x = e.clientX; p.y = e.clientY;
+  const ps = [...ptrs.values()], m = ptsMid(ps);
+  if (!gest.moved) { // small wiggles stay taps
+    if (!ps.some(q => Math.hypot(q.x - q.x0, q.y - q.y0) > 5)) return;
+    gest.moved = true; map._moveStart(true, false); map.fire('dragstart');
+    anchorGesture(); // start from where the fingers are now, so the map doesn't jump by the 5px
+    return;
+  }
+  let z = gest.z;
+  if (gest.n > 1 && ps.length > 1) {
+    const d = ptsDist(ps), a = ptsAng(ps);
+    if (gest.d > 0) { z = gest.z + Math.log2(d / gest.d); if (Math.abs(z - gest.z) > 0.01) gest.zoomed = true; }
+    // Turning only starts after a deliberate twist, so an ordinary pinch never tilts the map.
+    if (!gest.twisting && Math.abs(twistDiff(a, gest.a)) > 10) { gest.twisting = true; gest.a = a; gest.rot = mapRot; }
+    if (gest.twisting) setRot(gest.rot + twistDiff(a, gest.a));
+  }
+  z = Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), z));
+  placeAt(m, z);
+  const t = performance.now(); gest.hist.push({t, x: m.x, y: m.y}); while (gest.hist.length > 2 && t - gest.hist[0].t > 100) gest.hist.shift();
+  e.preventDefault();
+}, {passive: false});
+function pointerEnd(e) {
+  if (!ptrs.has(e.pointerId)) return;
+  ptrs.delete(e.pointerId);
+  if (!gest) return;
+  if (ptrs.size) { anchorGesture(); return; }
+  const h = gest.hist, a = h[0], b = h[h.length - 1];
+  // A one-finger flick keeps gliding and slows down, like any map app.
+  if (gest.moved && gest.n === 1 && h.length > 1 && b.t - a.t > 0 && performance.now() - b.t < 60) {
+    let vx = (b.x - a.x) / (b.t - a.t), vy = (b.y - a.y) / (b.t - a.t);
+    if (Math.hypot(vx, vy) > 0.25) {
+      let m = {x: b.x, y: b.y}, last = performance.now();
+      const step = now => { const dt = Math.min(40, now - last); last = now; const k = Math.pow(0.94, dt / 16);
+        vx *= k; vy *= k; m = {x: m.x + vx * dt, y: m.y + vy * dt}; placeAt(m, gest.cur ? gest.cur.z : map.getZoom());
+        if (Math.hypot(vx, vy) < 0.03) { inertia = null; endGesture(); } else inertia.raf = requestAnimationFrame(step); };
+      inertia = {raf: requestAnimationFrame(step)}; return;
+    }
+  }
+  endGesture();
+}
+window.addEventListener('pointerup', pointerEnd);
+window.addEventListener('pointercancel', pointerEnd);
+setRot(view.r || 0);
 let baseGroup = L.layerGroup().addTo(map), offlineUnder = null;
 function tl(key, nz, extra = {}) {
   return L.tileLayer(TILE[key], Object.assign({
@@ -188,7 +330,14 @@ function syncParcelVisibility_() {
 }
 map.on('zoomend', () => syncParcelVisibility());
 map.on('zoomend', () => { zoomHint(); $('#map').classList.toggle('nolabels', !S.showLabels || map.getZoom() < 15); });
-map.on('moveend', () => { const c = map.getCenter(); ls.set('view', {c: [c.lat, c.lng], z: map.getZoom()}); updateDlEstimate(); });
+map.on('moveend', () => { const c = map.getCenter(); ls.set('view', {c: [c.lat, c.lng], z: map.getZoom(), r: mapRot}); updateDlEstimate(); });
+function resetNorth() {
+  const from = mapRot, t0 = performance.now();
+  const step = now => { const k = Math.min(1, (now - t0) / 300), e = 1 - Math.pow(1 - k, 3); setRot(from * (1 - e)); if (k < 1) requestAnimationFrame(step); else { setRot(0); map.fire('moveend'); } };
+  requestAnimationFrame(step);
+}
+$('#bNorth').onclick = resetNorth;
+$('#topArrow').addEventListener('click', () => { if (mapRot) resetNorth(); });
 map.on('dragstart', () => { if (S.follow) { S.follow = false; $('#bLocate').classList.remove('on'); } });
 map.on('click', () => { $('#layerMenu').style.display = 'none'; });
 
@@ -1474,7 +1623,7 @@ function fixBottom() {
     if (gap > fullH * 0.4) gap = 0; // a reading that far off is not this bug; leave the layout alone
   }
   document.documentElement.style.setProperty('--bFix', -gap + 'px');
-  map.invalidateSize();
+  sizeMapInner(); map.invalidateSize();
 }
 ['resize', 'orientationchange', 'pageshow'].forEach(t => window.addEventListener(t, () => setTimeout(fixBottom, 60)));
 window.visualViewport?.addEventListener('resize', () => setTimeout(fixBottom, 60));

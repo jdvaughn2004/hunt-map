@@ -27,7 +27,7 @@ h3{margin:0 0 8px;font-size:15px;font-weight:650}
 .badge{font-size:10.5px;padding:2px 6px;border-radius:6px;background:#3a2a12;color:#ffb070;margin-left:6px;vertical-align:2px;font-weight:600}
 
 /* map */
-#map{position:fixed;inset:0;bottom:calc(var(--navh) + var(--safeB) + var(--bFix));background:#0b0f0d}
+#map{position:fixed;inset:0;overflow:hidden;touch-action:none;bottom:calc(var(--navh) + var(--safeB) + var(--bFix));background:#0b0f0d}
 #mapUI{position:fixed;inset:0;bottom:calc(var(--navh) + var(--safeB) + var(--bFix));pointer-events:none;z-index:1000}
 #mapUI>*{pointer-events:auto}
 #top{position:absolute;left:10px;right:10px;top:calc(var(--safeT) + 10px);display:flex;gap:10px;align-items:center;border-radius:16px;padding:8px 12px;cursor:pointer}
@@ -206,3 +206,12 @@ progress{width:100%;height:8px;margin-top:8px;accent-color:var(--accent)}
 @keyframes wiBeat{0%,100%{transform:scale(.9)}50%{transform:scale(1.08)}}
 @keyframes wiBeatSm{0%,100%{transform:scale(.74)}50%{transform:scale(.84)}}
 @media (prefers-reduced-motion:reduce){.wi *{animation:none!important}}
+
+/* turning map */
+#mapInner{position:absolute;left:50%;top:50%;transform:rotate(var(--rot,0deg));background:#0b0f0d;touch-action:none}
+/* turn the contents back upright around the anchor; the positioned element itself must not turn */
+#mapInner .leaflet-marker-icon>*{rotate:calc(-1 * var(--rot,0deg));transform-origin:var(--ox,50%) var(--oy,50%)}
+#mapInner .popup-rot{position:relative;rotate:calc(-1 * var(--rot,0deg));transform-origin:50% 100%}
+.attr-fixed{position:absolute;right:0;bottom:0;z-index:800}
+#topArrow{transition:none}
+#bNorth svg{transition:none}
