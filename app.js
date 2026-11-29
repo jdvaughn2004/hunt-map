@@ -224,7 +224,11 @@ function placeAt(m, z) {
   const c = map.unproject(map.project(gest.ll, z).subtract(u), z);
   map._move(c, z, {pinch: true, round: false});
   gest.cur = {c, z};
+  // Re-pick and re-fit the property names while the fingers are still moving, not only after they lift.
+  const now = performance.now();
+  if (now - lastLiveLabels > 120) { lastLiveLabels = now; try { renderOwnerLabels(); } catch (e) {} }
 }
+let lastLiveLabels = 0;
 function endGesture() {
   const g = gest; gest = null;
   if (!g || !g.moved || !g.cur) return;
@@ -290,7 +294,7 @@ setRot(view.r || 0);
 let baseGroup = L.layerGroup().addTo(map), offlineUnder = null;
 function tl(key, nz, extra = {}) {
   return L.tileLayer(TILE[key], Object.assign({
-    maxNativeZoom: nz, maxZoom: 21, keepBuffer: 4, updateWhenZooming: true, updateWhenIdle: false,
+    maxNativeZoom: nz, maxZoom: 21, keepBuffer: 4, updateWhenZooming: true, updateWhenIdle: false, updateInterval: 100,
     attribution: key.startsWith('usgs') ? 'USGS' : 'Esri, Maxar, Earthstar Geographics',
   }, extra));
 }
@@ -1009,7 +1013,7 @@ function renderOwnerLabels() {
   }
 }
 let ownerLabelT = null;
-function scheduleOwnerLabels() { clearTimeout(ownerLabelT); ownerLabelT = setTimeout(() => { try { renderOwnerLabels(); } catch (e) {} }, 150); }
+function scheduleOwnerLabels() { clearTimeout(ownerLabelT); ownerLabelT = setTimeout(() => { try { renderOwnerLabels(); } catch (e) {} }, 40); }
 map.on('moveend', scheduleOwnerLabels);
 function normalizeFC(gj) {
   if (Array.isArray(gj)) gj = {type: 'FeatureCollection', features: gj.flatMap(x => x.features || [])};
