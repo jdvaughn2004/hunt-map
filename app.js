@@ -230,13 +230,17 @@ function placeAt(m, z) {
   const c = map.unproject(map.project(gest.ll, z).subtract(u), z);
   map._move(c, z, {pinch: true, round: false});
   gest.cur = {c, z};
+  // A long pinch otherwise shows the starting pictures and property lines blown up 16-30x, which costs iPhone
+  // a lot of graphics memory. Every 2 zoom levels, redraw everything at the current zoom and carry on.
+  if (settleZ == null) settleZ = z;
+  else if (Math.abs(z - settleZ) >= 2) { settleZ = z; map._moveEnd(true); map._moveStart(true, false); }
   // Re-pick and re-fit the property names while the fingers are still moving, not only after they lift.
   const now = performance.now();
   if (now - lastLiveLabels > 200) { lastLiveLabels = now; try { renderOwnerLabels(); } catch (e) {} }
 }
-let lastLiveLabels = 0, pendingPlace = null, placeRaf = 0;
+let lastLiveLabels = 0, pendingPlace = null, placeRaf = 0, settleZ = null;
 function endGesture() {
-  const g = gest; gest = null;
+  const g = gest; gest = null; settleZ = null;
   if (!g || !g.moved || !g.cur) { flushAfterGesture(); return; }
   map.once('moveend', () => setTimeout(flushAfterGesture, 0));
   if (Math.abs(mapRot) < 4) setRot(0); // close to north: snap to it
@@ -303,7 +307,7 @@ setRot(view.r || 0);
 let baseGroup = L.layerGroup().addTo(map), offlineUnder = null;
 function tl(key, nz, extra = {}) {
   return L.tileLayer(TILE[key], Object.assign({
-    maxNativeZoom: nz, maxZoom: 21, keepBuffer: 4, updateWhenZooming: true, updateWhenIdle: false, updateInterval: 100,
+    maxNativeZoom: nz, maxZoom: 21, keepBuffer: 2, updateWhenZooming: true, updateWhenIdle: false, updateInterval: 100,
     attribution: key.startsWith('usgs') ? 'USGS' : 'Esri, Maxar, Earthstar Geographics',
   }, extra));
 }
@@ -312,6 +316,10 @@ function setBase(k) {
   S.base = k; ls.set('base2', k);
   baseGroup.clearLayers();
   BASES[k].layers.forEach(([key, nz], i) => tl(key, nz, {zIndex: i + 1}).addTo(baseGroup));
+  /* Past a map's real detail, each picture is stretched; at 32x one tile is ~8,000 px wide and iPhone can run out
+     of graphics memory and close the app. Allow 4x stretch (2 zoom levels) at most. */
+  const cap = Math.min(21, Math.max(...BASES[k].layers.map(l => l[1])) + 2);
+  map.setMaxZoom(cap); if (map.getZoom() > cap) map.setZoom(cap);
   $$('#baseSeg button').forEach(b => b.classList.toggle('on', b.dataset.base === k));
   $('#baseNote').textContent = BASES[k].note;
   syncOfflineUnderlay(); updateDlEstimate(); zoomHint();
@@ -1647,6 +1655,28 @@ function fixBottom() {
 window.visualViewport?.addEventListener('resize', () => setTimeout(fixBottom, 60));
 document.addEventListener('focusout', e => { if (e.target.matches('input, textarea, select')) setTimeout(fixBottom, 250); });
 fixBottom();
+
+/* ---------- crash note ----------
+   If iPhone closes the app (usually for memory), the page gets no chance to say so. So the app keeps a short
+   note of what it was doing; if the next start finds the note still marked "open", it was an unexpected close. */
+function tilesHeld() { return mapEl.querySelectorAll('.leaflet-tile').length; }
+function aliveNote(open) {
+  try { ls.set('alive', {open, t: Date.now(), z: +map.getZoom().toFixed(1), base: BASES[S.base]?.name || S.base, rot: Math.round(mapRot), tiles: tilesHeld(), names: ownerLabelLayer.getLayers().length, v: $('#appVer').textContent}); } catch (e) {}
+}
+(() => {
+  const prev = ls.get('alive', null);
+  if (prev && prev.open && Date.now() - prev.t < 7 * 86400e3) ls.set('lastCrash', prev);
+  const lc = ls.get('lastCrash', null), el = $('#crashNote');
+  if (lc && el && Date.now() - lc.t < 7 * 86400e3) {
+    el.textContent = `Last unexpected close: ${new Date(lc.t).toLocaleString([], {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'})} · zoom ${lc.z} · ${lc.base} · ${lc.tiles} tiles · turned ${lc.rot}° · v${lc.v}`;
+    el.style.display = 'block';
+  }
+  aliveNote(true);
+  map.on('moveend', () => aliveNote(true));
+  setInterval(() => { if (document.visibilityState === 'visible') aliveNote(true); }, 5000);
+  document.addEventListener('visibilitychange', () => aliveNote(document.visibilityState === 'visible'));
+  window.addEventListener('pagehide', () => aliveNote(false));
+})();
 
 /* ---------- boot ---------- */
 setBase(S.base);
