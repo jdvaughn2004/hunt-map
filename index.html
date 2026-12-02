@@ -119,9 +119,10 @@
     <div class="card">
       <h3>Offline map</h3>
       <div class="kv" id="offStatus"></div>
-      <div class="small muted" style="margin:8px 0">Saves USGS aerial and topo for the area on the map. Do it on WiFi. When you lose signal the map switches to the saved aerial on its own.</div>
+      <div class="small muted" style="margin:8px 0">Saves the free USGS aerial (and topo for "Save map area") so the background shows with no signal. Satellite HD can't be saved; when it won't load, the map shows the saved aerial underneath on its own. Smallest option: around your pins (about 1 mile out). Whole counties: use the buttons on each saved county in Property lines. Do it on WiFi.</div>
       <div class="row"><label class="small">Detail to <select id="dlMaxZ"><option value="15">zoom 15</option><option value="16" selected>zoom 16</option></select></label><span class="small muted" id="dlEstimate"></span></div>
       <div class="row" style="margin-top:8px"><button class="btn primary" id="bDownload">Save map area</button><button class="btn" id="bClearTiles">Clear saved map</button></div>
+      <div class="row" style="margin-top:8px"><button class="btn" id="bSavePins">Save map around my pins</button><span class="small muted" id="pinEstimate"></span></div>
       <progress id="dlProg" value="0" max="1" style="display:none"></progress>
       <div class="small muted" id="dlMsg"></div>
     </div>

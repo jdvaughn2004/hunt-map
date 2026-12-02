@@ -315,7 +315,8 @@ function setBase(k) {
   if (!BASES[k]) k = 'hd';
   S.base = k; ls.set('base2', k);
   baseGroup.clearLayers();
-  BASES[k].layers.forEach(([key, nz], i) => tl(key, nz, {zIndex: i + 1}).addTo(baseGroup));
+  BASES[k].layers.forEach(([key, nz], i) => { const L1 = tl(key, nz, {zIndex: i + 1}).addTo(baseGroup); if (i === 0 && key === 'esri') watchEsri(L1); });
+  esriTrouble = false;
   /* Past a map's real detail, each picture is stretched; at 32x one tile is ~8,000 px wide and iPhone can run out
      of graphics memory and close the app. Allow 4x stretch (2 zoom levels) at most. */
   const cap = Math.min(21, Math.max(...BASES[k].layers.map(l => l[1])) + 2);
@@ -325,8 +326,22 @@ function setBase(k) {
   syncOfflineUnderlay(); updateDlEstimate(); zoomHint();
 }
 // With no signal, slip the saved USGS aerial underneath so the map never goes blank.
+/* The phone often still says "online" with one bar, or right after coming back from the background, so also
+   watch the Satellite HD pictures themselves: if they fail, or sit unloaded for 6 seconds, show the saved free
+   USGS aerial underneath until Satellite HD loads again. */
+let esriTrouble = false, esriWait = null;
+function watchEsri(layer) {
+  let ok = 0; // pictures that actually arrived since the trouble began
+  const trouble = () => { ok = 0; if (!esriTrouble) { esriTrouble = true; syncOfflineUnderlay(); } };
+  const recovered = () => { clearTimeout(esriWait); if (esriTrouble) { esriTrouble = false; syncOfflineUnderlay(); } };
+  layer.on('tileerror', trouble);
+  layer.on('loading', () => { clearTimeout(esriWait); esriWait = setTimeout(trouble, 6000); });
+  // "load" also fires when every picture failed, so only real arrivals end the fallback.
+  layer.on('tileload', () => { ok++; if (esriTrouble && ok >= 4) recovered(); }); // a few quick pictures don't prove the rest aren't stuck
+  layer.on('load', () => { if (!esriTrouble) clearTimeout(esriWait); else if (ok > 0) recovered(); });
+}
 function syncOfflineUnderlay() {
-  const need = !navigator.onLine && (S.base === 'hd' || S.base === 'hdroads');
+  const need = (!navigator.onLine || esriTrouble) && (S.base === 'hd' || S.base === 'hdroads');
   if (need && !offlineUnder) { offlineUnder = tl('usgsImg', 16, {zIndex: 0}); offlineUnder.addTo(map); offlineUnder.bringToBack(); }
   if (!need && offlineUnder) { map.removeLayer(offlineUnder); offlineUnder = null; }
 }
@@ -795,9 +810,18 @@ async function saveCounty(src, btn) {
   try {
     const ver = await remoteVersion(src).catch(() => null);
     await fetchAll(src, '&where=1%3D1', n => btn.textContent = `Saving… ${n.toLocaleString()}`);
-    Object.assign(LIVE[src.id], {done: true, ver, url: src.url, savedAt: Date.now()}); saveLive(src); toast(`${src.name} saved for offline`);
+    Object.assign(LIVE[src.id], {done: true, ver, url: src.url, savedAt: Date.now()}); saveLive(src); toast(`${src.name} lines saved. Save its aerial map too (button on the county)`, 4500);
   } catch (e) { toast('Download stopped: ' + e.message); }
   btn.disabled = false; renderSources();
+}
+// Counting a county's tiles walks every parcel, so remember the answer until the parcels change.
+const ctMemo = {};
+function countyTileCount(src, z) { const k = `${src.id}:${LIVE[src.id].feat.size}:${LIVE[src.id].savedAt}:${z}`; return ctMemo[k] ??= countyTileKeys(src, z).size; }
+function countyMapLine(src) {
+  const cm = ls.get('countyMap', {})[src.id];
+  if (countyMapBusy[src.id]) return '<div class="small warn">Saving the aerial map…</div>';
+  return cm ? `<div class="small"><span class="good">aerial map saved ✔</span> <span class="muted">(${cm.z >= 16 ? 'full detail' : 'lighter'})</span></div>`
+    : '<div class="small muted">Lines saved. Save the aerial map too so the background shows with no signal:</div>';
 }
 function renderSources() {
   const box = $('#srcList'); if (!box) return;
@@ -809,10 +833,13 @@ function renderSources() {
     return `<div class="camrow" style="cursor:default;padding:9px 10px"><div class="grow"><div class="nm">${esc(src.name)}${src === hereSrc ? ' <span class="badge" style="background:#1d3a2a;color:#9be3b5">ON MAP</span>' : ''}</div>
       <div class="small muted">by ${esc(src.by)}${src.edited ? ' · updated ' + new Date(src.edited).toLocaleDateString([], {month: 'short', year: 'numeric'}) : ''}${src.f && !src.f.owner ? ' · lines only' : ''}</div>
       <div class="small">${st.feat.size.toLocaleString()} parcels on this phone${st.done ? ' · <span class="good">whole county saved ✔</span>' : ''}${st.refreshing ? ' · <span class="warn">downloading newer data…</span>' : st.feat.size ? '<br><span class="muted">Updates itself when the county posts new data</span>' : ''}</div></div>
-      <div style="display:flex;flex-direction:column;gap:6px">${src.download && !st.done ? `<button class="btn sm" data-save="${src.id}">Save county</button>` : ''}${src.custom ? `<button class="btn sm" data-rm="${src.id}">Remove</button>` : ''}</div></div>`; };
+      ${st.done ? countyMapLine(src) : ''}
+      <div style="display:flex;flex-direction:column;gap:6px">${src.download && !st.done ? `<button class="btn sm" data-save="${src.id}">Save county</button>` : ''}${st.done && !countyMapBusy[src.id] && !(ls.get('countyMap', {})[src.id]?.z >= 16) ? `<button class="btn sm" data-map16="${src.id}">Map, full detail · ~${mbOf(countyTileCount(src, 16))} MB</button>${ls.get('countyMap', {})[src.id] ? '' : `<button class="btn sm" data-map15="${src.id}">Map, lighter · ~${mbOf(countyTileCount(src, 15))} MB</button>`}` : ''}${src.custom ? `<button class="btn sm" data-rm="${src.id}">Remove</button>` : ''}</div></div>`; };
   box.innerHTML = (here && !hereSrc ? `<div class="small warn">The map is on ${esc(here.n)} County, which has no free property lines yet. Try "Find another layer" below, or load a county file.</div>` : '') +
     (show.length ? show.map(row).join('') : '<div class="small muted">Nothing saved yet. Pan to your land and zoom in.</div>');
   box.querySelectorAll('[data-save]').forEach(b => b.onclick = () => saveCounty(PARCEL_SOURCES.find(s => s.id === b.dataset.save), b));
+  box.querySelectorAll('[data-map16]').forEach(b => b.onclick = () => saveCountyMap(PARCEL_SOURCES.find(s => s.id === b.dataset.map16), 16, b));
+  box.querySelectorAll('[data-map15]').forEach(b => b.onclick = () => saveCountyMap(PARCEL_SOURCES.find(s => s.id === b.dataset.map15), 15, b));
   box.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => removeSource(b.dataset.rm));
 }
 function removeSource(id) {
@@ -1398,6 +1425,57 @@ function updateDlEstimate() {
   el.innerHTML = n > TILE_CAP ? '<span class="warn">Area too big. Zoom the map in to your property first.</span>' : `${n.toLocaleString()} tiles, about ${Math.max(1, Math.round(n * 0.02))} MB`;
 }
 $('#dlMaxZ').onchange = updateDlEstimate;
+const MB_PER_TILE = 0.02; // USGS aerial tiles average roughly 20 KB; real size varies with the ground (woods vs fields)
+const usgsUrl = (key, z, x, y) => TILE[key].replace('{z}', z).replace('{x}', x).replace('{y}', y);
+// Tiles covering a set of lat/lng boxes at maxZ, plus every zoom out to 11, as "z/x/y" keys.
+function tilesForBoxes(boxes, maxZ) {
+  const keys = new Set();
+  for (const [w, sth, e, n] of boxes) {
+    const x0 = lon2x(clampLon(w), maxZ), x1 = lon2x(clampLon(e), maxZ), y0 = lat2y(clampLat(n), maxZ), y1 = lat2y(clampLat(sth), maxZ);
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = maxZ, xx = x, yy = y; z >= 11; z--, xx >>= 1, yy >>= 1) keys.add(`${z}/${xx}/${yy}`);
+  }
+  return keys;
+}
+// A county's map: only tiles that touch its parcels, so the empty corners of the county's box aren't saved.
+function countyTileKeys(src, maxZ) { return tilesForBoxes([...LIVE[src.id].feat.values()].map(bbOf), maxZ); }
+// Around pins: a box about 1.5 km (~1 mile) out from each pin.
+function pinTileKeys(maxZ) {
+  const dLat = 1.5 / 111;
+  return tilesForBoxes(S.pins.filter(p => typeof p.lat === 'number').map(p => { const dLng = dLat / Math.cos(p.lat * rad); return [p.lng - dLng, p.lat - dLat, p.lng + dLng, p.lat + dLat]; }), maxZ);
+}
+const mbOf = n => Math.max(1, Math.round(n * MB_PER_TILE));
+// Download through the service worker (which keeps USGS tiles); tiles already saved come straight back from the phone.
+async function saveTiles(urls, onProg) {
+  try { await navigator.storage?.persist?.(); } catch (e) {}
+  let done = 0, fail = 0; const q = urls.slice();
+  await Promise.all(Array.from({length: 6}, async () => { while (q.length) { const u = q.shift();
+    try { await fetch(u, {mode: 'no-cors'}); } catch (e) { fail++; } onProg && onProg(++done, urls.length, fail); } }));
+  return {done, fail};
+}
+async function saveCountyMap(src, maxZ, btn) {
+  if (!navigator.serviceWorker?.controller) return toast('Offline saving needs the app opened from its web address. Reload once.');
+  if (!navigator.onLine) return toast('Needs signal (WiFi is best)');
+  const keys = [...countyTileKeys(src, maxZ)], urls = keys.map(k => { const [z, x, y] = k.split('/'); return usgsUrl('usgsImg', z, x, y); });
+  btn.disabled = true; countyMapBusy[src.id] = true;
+  const r = await saveTiles(urls, (d, n) => { btn.textContent = `Saving map… ${Math.round(d / n * 100)}%`; });
+  countyMapBusy[src.id] = false;
+  const cm = ls.get('countyMap', {}); cm[src.id] = {z: maxZ, n: urls.length, fail: r.fail, at: Date.now()}; ls.set('countyMap', cm);
+  toast(r.fail ? `${src.name} map saved with ${r.fail} misses. Run it again on better signal.` : `${src.name} map saved for offline ✔`, 4000);
+  renderSources(); renderOffStatus();
+}
+var countyMapBusy = {}; // var: the county list can draw before this line runs
+$('#bSavePins').onclick = async () => {
+  if (!S.pins.length) return toast('Drop some pins first (stands, gates, plots)');
+  if (!navigator.serviceWorker?.controller || !navigator.onLine) return toast('Needs signal and the app opened from its web address');
+  const maxZ = +$('#dlMaxZ').value, keys = [...pinTileKeys(maxZ)], urls = keys.map(k => { const [z, x, y] = k.split('/'); return usgsUrl('usgsImg', z, x, y); });
+  const prog = $('#dlProg'), b = $('#bSavePins'); prog.style.display = 'block'; prog.max = urls.length; prog.value = 0; b.disabled = true;
+  const r = await saveTiles(urls, (d, n) => { prog.value = d; $('#dlMsg').textContent = `${d} / ${n}`; });
+  b.disabled = false;
+  $('#dlMsg').innerHTML = r.fail ? `<span class="warn">Saved with ${r.fail} misses. Run it again on better signal.</span>` : `<span class="good">Aerial map around your ${S.pins.length} pins saved ✔</span>`;
+  renderOffStatus();
+};
+function updatePinEstimate() { const el = $('#pinEstimate'); if (el) el.textContent = S.pins.length ? `about ${mbOf(pinTileKeys(+$('#dlMaxZ').value).size)} MB` : 'no pins yet'; }
+$('#dlMaxZ').addEventListener('change', updatePinEstimate);
 $('#bDownload').onclick = async () => {
   if (!navigator.serviceWorker?.controller) { $('#dlMsg').innerHTML = '<span class="warn">Offline saving needs the app opened from its web address. Reload once after the first visit.</span>'; return; }
   const urls = tileList(); if (!urls) { toast('Too big. Zoom the map in to your property first.'); return; }
@@ -1414,6 +1492,7 @@ async function renderOffStatus() {
   const sw = !!navigator.serviceWorker?.controller; let tiles = '—', used = '';
   try { if (self.caches) { const c = await caches.open('hm-tiles'); tiles = (await c.keys()).length.toLocaleString(); } } catch (e) {}
   try { const est = await navigator.storage.estimate(); used = `${(est.usage / 1048576).toFixed(0)} MB of ${(est.quota / 1073741824).toFixed(1)} GB`; } catch (e) {}
+  updatePinEstimate();
   $('#offStatus').innerHTML = `<div>Connection</div><div>${navigator.onLine ? '<span class="good">Online</span>' : '<span class="warn">Offline</span>'}</div>
     <div>Offline mode</div><div>${sw ? '<span class="good">Ready</span>' : '<span class="warn">Not active yet</span>'}</div>
     <div>Saved tiles</div><div>${tiles}</div><div>Storage</div><div>${used || '—'}</div>
