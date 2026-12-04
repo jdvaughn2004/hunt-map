@@ -866,6 +866,34 @@ function countyMapLine(src) {
   return `<div class="small" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px">${have}
     <select class="sm" data-mapz="${src.id}" style="max-width:150px">${opts}</select><button class="btn sm" data-mapgo="${src.id}">Save</button></div>`;
 }
+// Which Georgia counties a layer's area touches (by county outline boxes), e.g. "Crawford, Peach, Bibb".
+function coversText(bb) {
+  if (!bb) return 'unknown area';
+  const hit = GA.filter(c => c.b && c.b[0] < bb[2] && c.b[2] > bb[0] && c.b[1] < bb[3] && c.b[3] > bb[1]);
+  const big = (bb[2] - bb[0]) * (bb[3] - bb[1]) > 4;
+  return hit.length ? (hit.length > 6 ? `${hit.length} counties${big ? ', a large region' : ''} (${hit.slice(0, 4).map(c => c.n).join(', ')}…)` : hit.map(c => c.n).join(', ')) : 'no Georgia county';
+}
+/* Ask an added layer's server directly what it has, in plain words, and load the parcels if it answers.
+   Uses the Georgia county the layer is named for when there is one, else the layer's own area. */
+async function checkLayer(src, btn) {
+  const st = LIVE[src.id], out = () => document.getElementById('chk_' + src.id), say = (t, cls) => { st.check = t; const el = out(); if (el) { el.className = 'small ' + (cls || ''); el.textContent = t; } };
+  if (!navigator.onLine) return say('Needs signal to check.', 'warn');
+  btn.disabled = true; say('Asking the server…', 'muted');
+  const gaC = GA.find(c => src.name.toLowerCase() === (c.n + ' county').toLowerCase()), box = gaC ? gaC.b : src.bbox, where = gaC ? gaC.n + ' County' : 'its area';
+  try {
+    const total = (await getJ(`${src.url}/query?where=1%3D1&returnCountOnly=true&f=json`)).count;
+    const inBox = (await getJ(`${src.url}/query?where=1%3D1&geometry=${box.join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&returnCountOnly=true&f=json`)).count;
+    if (!total) { say('The server says this layer is empty. Remove it.', 'warn'); return; }
+    if (!inBox) { say(`The server has ${total.toLocaleString()} parcels, but none in ${where}. Remove it.`, 'warn'); return; }
+    if (inBox > 30000) { say(`Server OK: about ${inBox.toLocaleString()} parcels in ${where}. Too many to load at once; zoom in on the map to load them.`, 'good'); return; }
+    say(`Server OK: ${inBox.toLocaleString()} parcels in ${where}. Loading them…`, 'muted');
+    await fetchAll(src, `&geometry=${box.join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects`, n => say(`Loading ${n.toLocaleString()} of ${inBox.toLocaleString()}…`, 'muted'));
+    saveLive(src);
+    say(st.feat.size ? `Loaded ${st.feat.size.toLocaleString()} parcels ✔` : `The server listed ${inBox.toLocaleString()} parcels but sent none back. It may block outside apps.`, st.feat.size ? 'good' : 'warn');
+    if (st.feat.size) setTimeout(renderSources, 1500);
+  } catch (e) { say(`The server refused: ${String(e.message || e).slice(0, 100)}`, 'warn'); }
+  finally { btn.disabled = false; }
+}
 function inGeorgia(bb) { return !bb || (bb[0] < -80.7 && bb[2] > -85.7 && bb[1] < 35.1 && bb[3] > 30.3); }
 function renderSources() {
   const box = $('#srcList'); if (!box) return;
@@ -880,12 +908,15 @@ function renderSources() {
       <div class="small">${st.feat.size.toLocaleString()} parcels on this phone${st.done ? ' · <span class="good">lines saved ✔</span>' : ''}${st.refreshing ? ' · <span class="warn">getting newer data…</span>' : ''}</div>
       ${src.custom && !inGeorgia(src.bbox) ? '<div class="small warn">This layer isn\'t in Georgia. Remove it.</div>' : ''}
       ${st.err ? `<div class="small warn">Couldn't load: ${esc(st.err)}</div>` : ''}
+      ${src.custom && inGeorgia(src.bbox) ? `<div class="small muted">Covers: ${esc(coversText(src.bbox))}</div>` : ''}
+      ${src.custom && !st.feat.size && inGeorgia(src.bbox) ? `<div class="small" id="chk_${src.id}">${esc(st.check || '')}</div>` : ''}
       ${st.done ? countyMapLine(src) : ''}</div>
-      <div style="display:flex;flex-direction:column;gap:6px;flex:none">${src.download && !st.done ? `<button class="btn sm" data-save="${src.id}">Save county</button>` : ''}${src.custom ? `<button class="btn sm" data-rm="${src.id}">Remove</button>` : ''}</div></div>`; };
+      <div style="display:flex;flex-direction:column;gap:6px;flex:none">${src.download && !st.done ? `<button class="btn sm" data-save="${src.id}">Save county</button>` : ''}${src.custom && !st.feat.size && inGeorgia(src.bbox) ? `<button class="btn sm" data-chk="${src.id}">Check</button>` : ''}${src.custom ? `<button class="btn sm" data-rm="${src.id}">Remove</button>` : ''}</div></div>`; };
   const ctr = map.getCenter(), mineHere = PARCEL_SOURCES.some(s => s.custom && inGeorgia(s.bbox) && s.bbox && ctr.lng > s.bbox[0] && ctr.lng < s.bbox[2] && ctr.lat > s.bbox[1] && ctr.lat < s.bbox[3] && !LIVE[s.id]?.err);
   box.innerHTML = (here && !hereSrc && !mineHere ? `<div class="small warn">The map is on ${esc(here.n)} County, which has no free property lines yet. Try "Find another layer" below, or load a county file.</div>` : '') +
     (show.length ? show.map(row).join('') : '<div class="small muted">Nothing saved yet. Pan to your land and zoom in.</div>');
   box.querySelectorAll('[data-save]').forEach(b => b.onclick = () => saveCounty(PARCEL_SOURCES.find(s => s.id === b.dataset.save), b));
+  box.querySelectorAll('[data-chk]').forEach(b => b.onclick = () => checkLayer(PARCEL_SOURCES.find(s => s.id === b.dataset.chk), b));
   box.querySelectorAll('[data-mapgo]').forEach(b => b.onclick = () => { const id = b.dataset.mapgo, z = +box.querySelector(`[data-mapz="${id}"]`).value;
     saveCountyMap(PARCEL_SOURCES.find(s => s.id === id), z, b); });
   box.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => removeSource(b.dataset.rm));
