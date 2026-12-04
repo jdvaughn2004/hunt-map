@@ -352,7 +352,10 @@ function zoomHint_() {
   const b = map.getBounds(), needZoom = S.showParcels && PARCEL_SOURCES.find(src => !LIVE[src.id]?.done && bboxHits(b, src.bbox) && z < src.minZoom);
   if (z > nz + 0.5) { el.textContent = `Max detail for ${BASES[S.base].name}. Try Satellite HD.`; el.style.display = 'block'; }
   else if (needZoom) { el.textContent = `Zoom in to load ${needZoom.name} property lines`; el.style.display = 'block'; }
-  else if (S.showParcels && z >= 12 && (() => { const c = countyOf(map.getCenter().lat, map.getCenter().lng); return c && !srcForCounty(c) && (el.textContent = `No free property lines for ${c.n} County yet`); })()) el.style.display = 'block';
+  else if (S.showParcels && z >= 12 && (() => { const c = countyOf(map.getCenter().lat, map.getCenter().lng); const ctr = map.getCenter(), mine = PARCEL_SOURCES.filter(s => s.custom && inGeorgia(s.bbox) && s.bbox && ctr.lng > s.bbox[0] && ctr.lng < s.bbox[2] && ctr.lat > s.bbox[1] && ctr.lat < s.bbox[3]);
+    if (!c || srcForCounty(c)) return false;
+    if (mine.length) { const bad = mine.find(s => LIVE[s.id]?.err); return bad ? (el.textContent = `Your added ${bad.name} layer isn't loading. See More.`) : (z < Math.min(...mine.map(s => s.minZoom)) && (el.textContent = 'Zoom in to load your added property lines')); }
+    return el.textContent = `No free property lines for ${c.n} County yet`; })()) el.style.display = 'block';
   else el.style.display = 'none';
 }
 map.on('moveend', () => zoomHint());
@@ -710,7 +713,7 @@ function saveLive(src) {
   clearTimeout(saveLiveT[src.id]);
   saveLiveT[src.id] = setTimeout(() => { const st = LIVE[src.id]; kvSet('live:' + src.id, {features: [...st.feat.values()], cells: [...st.cells], done: st.done, ver: st.ver || null, url: st.url || src.url, savedAt: st.savedAt || Date.now()}).catch(() => {}); }, 1500);
 }
-const qGeo = (src, extra) => `${src.url}/query?outFields=${src.fields}&outSR=4326&f=${src.kind === 'json' ? 'json' : 'geojson'}&geometryPrecision=6&maxAllowableOffset=0.000004&resultRecordCount=2000${extra}`;
+const qGeo = (src, extra) => `${src.url}/query?outFields=${src.fields}&outSR=4326&f=${src.kind === 'json' ? 'json' : 'geojson'}&geometryPrecision=6&maxAllowableOffset=0.000004${src.noPage ? '' : '&resultRecordCount=2000'}${extra}`;
 // Older map services only speak Esri JSON. Esri marks outer rings clockwise and holes counter-clockwise.
 function esriToGeo(j, oid) {
   const signed = r => { let a = 0; for (let i = 0, k = r.length - 1; i < r.length; k = i++) a += (r[i][0] - r[k][0]) * (r[i][1] + r[k][1]); return a; };
@@ -722,15 +725,45 @@ function esriToGeo(j, oid) {
     return {type: 'Feature', id: a[oid] ?? a.OBJECTID ?? a.FID, properties: a, geometry: polys.length === 1 ? {type: 'Polygon', coordinates: polys[0]} : {type: 'MultiPolygon', coordinates: polys}};
   }).filter(Boolean);
 }
+// Remember what a layer's server can do, so an added layer keeps working after a restart.
+function persistCustom(src, patch) {
+  Object.assign(src, patch);
+  if (src.custom) ls.set('customSrc', ls.get('customSrc', []).map(c => c.id === src.id ? Object.assign(c, patch) : c));
+}
 async function fetchAll(src, extra, onPage, sink) {
-  let off = 0; sink = sink || (fs => addLive(src, fs));
+  sink = sink || (fs => addLive(src, fs));
+  try { await fetchAll_(src, extra, onPage, sink); if (LIVE[src.id]) LIVE[src.id].err = null; }
+  catch (e) {
+    const msg = String(e.message || e);
+    // Many county servers are older: no GeoJSON answers and no paging. Step down and try again once each.
+    if (src.kind !== 'json') { persistCustom(src, {kind: 'json'}); return fetchAll(src, extra, onPage, sink); }
+    if (!src.noPage && /pagina|offset|resultRecordCount|400/i.test(msg)) { persistCustom(src, {noPage: true}); return fetchAll(src, extra, onPage, sink); }
+    if (LIVE[src.id]) { LIVE[src.id].err = msg.slice(0, 120); renderSourcesSoon(); }
+    throw e;
+  }
+}
+async function getJ(u) { const r = await fetch(u); if (!r.ok) throw new Error('HTTP ' + r.status); const j = await r.json(); if (j.error) throw new Error(j.error.message || 'service error'); return j; }
+async function fetchAll_(src, extra, onPage, sink) {
+  const take = j => { if (src.kind === 'json' && !src.oid && j.objectIdFieldName) persistCustom(src, {oid: j.objectIdFieldName});
+    return src.kind === 'json' ? esriToGeo(j, src.oid) : (j.features || []); };
+  if (src.noPage) {
+    // No paging: ask for the matching record numbers, then fetch them 200 at a time.
+    const ids = (await getJ(`${src.url}/query?returnIdsOnly=true&f=json${extra}`)).objectIds || [];
+    let done = 0;
+    for (let i = 0; i < ids.length; i += 200) {
+      const j = await getJ(qGeo(src, `&objectIds=${ids.slice(i, i + 200).join(',')}`));
+      const fs = take(j); sink(fs); done += fs.length; onPage && onPage(done);
+    }
+    return;
+  }
+  let off = 0;
   for (let guard = 0; guard < 300; guard++) {
-    const r = await fetch(qGeo(src, extra + `&resultOffset=${off}`)); if (!r.ok) throw new Error('HTTP ' + r.status);
-    const j = await r.json(); if (j.error) throw new Error(j.error.message || 'service error');
-    const fs = src.kind === 'json' ? esriToGeo(j, src.oid) : (j.features || []); sink(fs); off += fs.length; onPage && onPage(off);
+    const j = await getJ(qGeo(src, extra + `&resultOffset=${off}`));
+    const fs = take(j); sink(fs); off += fs.length; onPage && onPage(off);
     if (!fs.length || !(j.exceededTransferLimit || j.properties?.exceededTransferLimit)) break;
   }
 }
+let renderSrcT = null; function renderSourcesSoon() { clearTimeout(renderSrcT); renderSrcT = setTimeout(() => { try { renderSources(); zoomHint(); } catch (e) {} }, 300); }
 let liveBusy = 0;
 function bboxHits(b, bb) { return !(b.getEast() < bb[0] || b.getWest() > bb[2] || b.getNorth() < bb[1] || b.getSouth() > bb[3]); }
 async function loadLiveParcels() {
@@ -810,36 +843,45 @@ async function saveCounty(src, btn) {
   try {
     const ver = await remoteVersion(src).catch(() => null);
     await fetchAll(src, '&where=1%3D1', n => btn.textContent = `Saving… ${n.toLocaleString()}`);
-    Object.assign(LIVE[src.id], {done: true, ver, url: src.url, savedAt: Date.now()}); saveLive(src); toast(`${src.name} lines saved. Save its aerial map too (button on the county)`, 4500);
+    Object.assign(LIVE[src.id], {done: true, ver, url: src.url, savedAt: Date.now()}); saveLive(src); toast(`${src.name} lines saved. You can save its aerial map too, right on the county.`, 4500);
   } catch (e) { toast('Download stopped: ' + e.message); }
   btn.disabled = false; renderSources();
 }
 // Counting a county's tiles walks every parcel, so remember the answer until the parcels change.
 const ctMemo = {};
 function countyTileCount(src, z) { const k = `${src.id}:${LIVE[src.id].feat.size}:${LIVE[src.id].savedAt}:${z}`; return ctMemo[k] ??= countyTileKeys(src, z).size; }
+const MAP_LEVELS = {14: 'Basic', 15: 'Good', 16: 'Sharp'};
 function countyMapLine(src) {
   const cm = ls.get('countyMap', {})[src.id];
-  if (countyMapBusy[src.id]) return '<div class="small warn">Saving the aerial map…</div>';
-  return cm ? `<div class="small"><span class="good">aerial map saved ✔</span> <span class="muted">(${cm.z >= 16 ? 'full detail' : 'lighter'})</span></div>`
-    : '<div class="small muted">Lines saved. Save the aerial map too so the background shows with no signal:</div>';
+  if (countyMapBusy[src.id]) return '<div class="small warn">Saving aerial map…</div>';
+  const have = cm ? `<span class="good">aerial saved ✔</span> <span class="muted">${MAP_LEVELS[cm.z] || ''}</span>` : '<span class="muted">Aerial for no signal:</span>';
+  if (cm && cm.z >= 16) return `<div class="small">${have}</div>`;
+  const opts = [14, 15, 16].filter(z => !cm || z > cm.z).map(z => `<option value="${z}"${z === 15 ? ' selected' : ''}>${MAP_LEVELS[z]} · ~${mbOf(countyTileCount(src, z))} MB</option>`).join('');
+  return `<div class="small" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px">${have}
+    <select class="sm" data-mapz="${src.id}" style="max-width:150px">${opts}</select><button class="btn sm" data-mapgo="${src.id}">Save</button></div>`;
 }
+function inGeorgia(bb) { return !bb || (bb[0] < -80.7 && bb[2] > -85.7 && bb[1] < 35.1 && bb[3] > 30.3); }
 function renderSources() {
   const box = $('#srcList'); if (!box) return;
   const withSrc = GA.filter(c => c.s), own = GA.filter(c => c.s && c.s.f.owner);
   $('#catSummary').innerHTML = `Free property lines for <b>${withSrc.length} of ${GA.length}</b> Georgia counties (<b>${own.length}</b> with owner names). They load on their own as you zoom in. Anywhere you've looked stays on your phone for offline use. Save a whole county before you head out.`;
   const here = countyOf(map.getCenter().lat, map.getCenter().lng), hereSrc = here && srcForCounty(here);
-  const show = PARCEL_SOURCES.filter(src => src === hereSrc || src.custom || LIVE[src.id]?.feat.size);
+  const show = PARCEL_SOURCES.filter(src => src === hereSrc || src.custom || LIVE[src.id]?.feat.size)
+    .sort((a, b) => (!inGeorgia(a.bbox)) - (!inGeorgia(b.bbox)));
   const row = src => { const st = LIVE[src.id];
     return `<div class="camrow" style="cursor:default;padding:9px 10px"><div class="grow"><div class="nm">${esc(src.name)}${src === hereSrc ? ' <span class="badge" style="background:#1d3a2a;color:#9be3b5">ON MAP</span>' : ''}</div>
       <div class="small muted">by ${esc(src.by)}${src.edited ? ' · updated ' + new Date(src.edited).toLocaleDateString([], {month: 'short', year: 'numeric'}) : ''}${src.f && !src.f.owner ? ' · lines only' : ''}</div>
-      <div class="small">${st.feat.size.toLocaleString()} parcels on this phone${st.done ? ' · <span class="good">whole county saved ✔</span>' : ''}${st.refreshing ? ' · <span class="warn">downloading newer data…</span>' : st.feat.size ? '<br><span class="muted">Updates itself when the county posts new data</span>' : ''}</div></div>
-      ${st.done ? countyMapLine(src) : ''}
-      <div style="display:flex;flex-direction:column;gap:6px">${src.download && !st.done ? `<button class="btn sm" data-save="${src.id}">Save county</button>` : ''}${st.done && !countyMapBusy[src.id] && !(ls.get('countyMap', {})[src.id]?.z >= 16) ? `<button class="btn sm" data-map16="${src.id}">Map, full detail · ~${mbOf(countyTileCount(src, 16))} MB</button>${ls.get('countyMap', {})[src.id] ? '' : `<button class="btn sm" data-map15="${src.id}">Map, lighter · ~${mbOf(countyTileCount(src, 15))} MB</button>`}` : ''}${src.custom ? `<button class="btn sm" data-rm="${src.id}">Remove</button>` : ''}</div></div>`; };
-  box.innerHTML = (here && !hereSrc ? `<div class="small warn">The map is on ${esc(here.n)} County, which has no free property lines yet. Try "Find another layer" below, or load a county file.</div>` : '') +
+      <div class="small">${st.feat.size.toLocaleString()} parcels on this phone${st.done ? ' · <span class="good">lines saved ✔</span>' : ''}${st.refreshing ? ' · <span class="warn">getting newer data…</span>' : ''}</div>
+      ${src.custom && !inGeorgia(src.bbox) ? '<div class="small warn">This layer isn\'t in Georgia. Remove it.</div>' : ''}
+      ${st.err ? `<div class="small warn">Couldn't load: ${esc(st.err)}</div>` : ''}
+      ${st.done ? countyMapLine(src) : ''}</div>
+      <div style="display:flex;flex-direction:column;gap:6px;flex:none">${src.download && !st.done ? `<button class="btn sm" data-save="${src.id}">Save county</button>` : ''}${src.custom ? `<button class="btn sm" data-rm="${src.id}">Remove</button>` : ''}</div></div>`; };
+  const ctr = map.getCenter(), mineHere = PARCEL_SOURCES.some(s => s.custom && inGeorgia(s.bbox) && s.bbox && ctr.lng > s.bbox[0] && ctr.lng < s.bbox[2] && ctr.lat > s.bbox[1] && ctr.lat < s.bbox[3] && !LIVE[s.id]?.err);
+  box.innerHTML = (here && !hereSrc && !mineHere ? `<div class="small warn">The map is on ${esc(here.n)} County, which has no free property lines yet. Try "Find another layer" below, or load a county file.</div>` : '') +
     (show.length ? show.map(row).join('') : '<div class="small muted">Nothing saved yet. Pan to your land and zoom in.</div>');
   box.querySelectorAll('[data-save]').forEach(b => b.onclick = () => saveCounty(PARCEL_SOURCES.find(s => s.id === b.dataset.save), b));
-  box.querySelectorAll('[data-map16]').forEach(b => b.onclick = () => saveCountyMap(PARCEL_SOURCES.find(s => s.id === b.dataset.map16), 16, b));
-  box.querySelectorAll('[data-map15]').forEach(b => b.onclick = () => saveCountyMap(PARCEL_SOURCES.find(s => s.id === b.dataset.map15), 15, b));
+  box.querySelectorAll('[data-mapgo]').forEach(b => b.onclick = () => { const id = b.dataset.mapgo, z = +box.querySelector(`[data-mapz="${id}"]`).value;
+    saveCountyMap(PARCEL_SOURCES.find(s => s.id === id), z, b); });
   box.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => removeSource(b.dataset.rm));
 }
 function removeSource(id) {
@@ -904,6 +946,9 @@ async function findCounty() {
         const pf = k => (FEXACT[k] && names.find(n => FEXACT[k].includes(n.toUpperCase()))) || names.find(n => FRX[k].test(n) && !(FSKIP[k] && FSKIP[k].test(n))) || null;
         const f = {owner: pf('owner'), acres: pf('acres'), id: pf('id'), addr: pf('addr')};
         if (!f.id && !f.owner && !f.acres) continue;
+        const caps = {kind: /geojson/i.test(info.supportedQueryFormats || '') ? 'geojson' : 'json',
+          noPage: !(info.advancedQueryCapabilities && info.advancedQueryCapabilities.supportsPagination),
+          oid: info.objectIdField || (info.fields || []).find(x => x.type === 'esriFieldTypeOID')?.name};
         const [cnt, ext] = await Promise.all([J(u + '/query?where=1%3D1&returnCountOnly=true&f=json'), J(u + '/query?where=1%3D1&returnExtentOnly=true&outSR=4326&f=json')]);
         const e = ext.extent; if (!e || !isFinite(e.xmin) || !cnt.count) continue;
         // How many of its parcels are actually in this Georgia county (by the county's box; edges can catch a few neighbors).
@@ -920,7 +965,7 @@ async function findCounty() {
         if (f.owner) { const sm = await J(u + `/query?where=1%3D1&outFields=${encodeURIComponent(f.owner)}&returnGeometry=false&resultRecordCount=6&f=json`); sample = (sm.features || []).map(x => clean(x.attributes[f.owner])).filter(v => v && v.length > 3 && /[a-z]{2}/i.test(v)).slice(0, 2); if (!sample.length) f.owner = null; }
         const cx = (e.xmin + e.xmax) / 2, cy = (e.ymin + e.ymax) / 2, inGA = cx > -85.7 && cx < -80.7 && cy > 30.3 && cy < 35.1;
         if (!cbb && !inGA) continue; // Georgia only: other states' layers can't show your land
-        cands.push({title: it.title, pub: it.owner, url: u, count: cnt.count, inCounty, f, dataAsOf, bbox: [e.xmin, e.ymin, e.xmax, e.ymax], edited: info.editingInfo?.lastEditDate || it.modified, sample, inGA, gaC});
+        cands.push({title: it.title, pub: it.owner, url: u, count: cnt.count, inCounty, f, dataAsOf, caps, bbox: [e.xmin, e.ymin, e.xmax, e.ymax], edited: info.editingInfo?.lastEditDate || it.modified, sample, inGA, gaC});
         progress();
       }
     } catch (e) {}
@@ -972,9 +1017,11 @@ function renderFind(cands, {done, where, gaC, raw, checked = 0, total = 0}) {
   box.querySelectorAll('[data-use]').forEach(b => b.onclick = () => { findRun++; useCand(findCands[+b.dataset.use], raw); });
 }
 function useCand(c, label) {
+  const dup = ls.get('customSrc', []).find(x => x.url === c.url);
+  if (dup) { $('#findResults').innerHTML = ''; showPage('map'); const fb = c.gaC ? c.gaC.b : c.bbox; map.fitBounds([[fb[1], fb[0]], [fb[3], fb[2]]]); return toast(`Already added as ${dup.name}`); }
   const area = Math.max((c.bbox[2] - c.bbox[0]) * (c.bbox[3] - c.bbox[1]), 0.005), dense = c.count / area > 300000;
   const nm = c.gaC ? c.gaC.n + ' County' : /county/i.test(label) ? label.replace(/\b\w/g, ch => ch.toUpperCase()) : label.replace(/\b\w/g, ch => ch.toUpperCase()) + ' County';
-  const cfg = {id: 'c_' + uid(), name: nm, by: c.pub, url: c.url, fields: '*', bbox: c.bbox, minZoom: dense ? 15 : 13, cell: dense ? 0.008 : 0.03, download: c.count <= 30000, f: c.f, custom: true};
+  const cfg = Object.assign({id: 'c_' + uid(), name: nm, by: c.pub, url: c.url, fields: '*', bbox: c.bbox, minZoom: dense ? 15 : 13, cell: dense ? 0.008 : 0.03, download: c.count <= 30000, f: c.f, custom: true}, c.caps || {});
   ls.set('customSrc', [...ls.get('customSrc', []), cfg]);
   const src = makeCustom(cfg); PARCEL_SOURCES.push(src); initLive(src);
   $('#findResults').innerHTML = ''; $('#findCounty').value = '';
