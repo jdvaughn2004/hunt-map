@@ -351,7 +351,13 @@ function zoomHint_() {
   const nz = Math.max(...BASES[S.base].layers.map(l => l[1]));
   const b = map.getBounds(), needZoom = S.showParcels && PARCEL_SOURCES.find(src => !LIVE[src.id]?.done && bboxHits(b, src.bbox) && z < src.minZoom);
   if (z > nz + 0.5) { el.textContent = `Max detail for ${BASES[S.base].name}. Try Satellite HD.`; el.style.display = 'block'; }
-  else if (needZoom) { el.textContent = `Zoom in to load ${needZoom.name} property lines`; el.style.display = 'block'; }
+  else if (needZoom) {
+    // Some of the county may already be on the phone from earlier browsing; say why the rest is missing.
+    el.textContent = LIVE[needZoom.id]?.feat.size
+      ? `Showing parts of ${needZoom.name} you've viewed. Zoom in for more, or save the whole county in More.`
+      : `Zoom in to load ${needZoom.name} property lines`;
+    el.style.display = 'block';
+  }
   else if (S.showParcels && z >= 12 && (() => { const c = countyOf(map.getCenter().lat, map.getCenter().lng); const ctr = map.getCenter(), mine = PARCEL_SOURCES.filter(s => s.custom && inGeorgia(s.bbox) && s.bbox && ctr.lng > s.bbox[0] && ctr.lng < s.bbox[2] && ctr.lat > s.bbox[1] && ctr.lat < s.bbox[3]);
     if (!c || srcForCounty(c)) return false;
     if (mine.length) { const bad = mine.find(s => LIVE[s.id]?.err); return bad ? (el.textContent = `Your added ${bad.name} layer isn't loading. See More.`) : (z < Math.min(...mine.map(s => s.minZoom)) && (el.textContent = 'Zoom in to load your added property lines')); }
