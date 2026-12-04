@@ -866,6 +866,28 @@ function countyMapLine(src) {
   return `<div class="small" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px">${have}
     <select class="sm" data-mapz="${src.id}" style="max-width:150px">${opts}</select><button class="btn sm" data-mapgo="${src.id}">Save</button></div>`;
 }
+// Spots well inside a county (at least ~2.5 km from its outline), used to test whether a layer really covers it.
+function interiorPoints(c, want = 6) {
+  const [w, sth, e, n] = c.b, rings = c.g, pts = [];
+  const segDist = (p, a, b) => { const dx = b[0] - a[0], dy = b[1] - a[1], t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy); };
+  for (let i = 1; i < 9; i++) for (let j = 1; j < 9; j++) {
+    const p = [w + (e - w) * i / 9, sth + (n - sth) * j / 9];
+    if (!rings.some(r => inRing(p, r))) continue;
+    let d = Infinity; for (const r of rings) for (let k = 0; k < r.length - 1; k++) d = Math.min(d, segDist(p, r[k], r[k + 1]));
+    if (d > 0.025) pts.push(p);
+  }
+  // spread the picks across the county
+  const step = Math.max(1, Math.floor(pts.length / want)); return pts.filter((_, i) => i % step === 0).slice(0, want);
+}
+// Share of those inside spots that have a parcel under them. Parcels tile the land, so a layer that truly
+// covers the county scores near 100%; one that only has a neighbor county's parcels inside the box scores ~0%.
+async function coverageOf(url, c, J) {
+  const pts = interiorPoints(c); if (!pts.length) return null;
+  const hits = await Promise.all(pts.map(p => J(`${url}/query?where=1%3D1&geometry=${[p[0] - 0.0004, p[1] - 0.0004, p[0] + 0.0004, p[1] + 0.0004].join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&returnCountOnly=true&f=json`)
+    .then(j => (j.count || 0) > 0).catch(() => false)));
+  return hits.filter(Boolean).length / pts.length;
+}
 // Which Georgia counties a layer's area touches (by county outline boxes), e.g. "Crawford, Peach, Bibb".
 function coversText(bb) {
   if (!bb) return 'unknown area';
@@ -885,6 +907,13 @@ async function checkLayer(src, btn) {
     const inBox = (await getJ(`${src.url}/query?where=1%3D1&geometry=${box.join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&returnCountOnly=true&f=json`)).count;
     if (!total) { say('The server says this layer is empty. Remove it.', 'warn'); return; }
     if (!inBox) { say(`The server has ${total.toLocaleString()} parcels, but none in ${where}. Remove it.`, 'warn'); return; }
+    if (gaC) {
+      const cov = await coverageOf(src.url, gaC, u => getJ(u));
+      if (cov != null && cov < 0.5) {
+        const near = GA.filter(c => c !== gaC && c.b[0] < gaC.b[2] && c.b[2] > gaC.b[0] && c.b[1] < gaC.b[3] && c.b[3] > gaC.b[1]).map(c => c.n);
+        say(`This layer has parcels near ${where} (likely ${near.slice(0, 3).join(', ')}), but ${cov ? 'almost ' : ''}none inside it. It won't show your land there. Remove it.`, 'warn'); return;
+      }
+    }
     if (inBox > 30000) { say(`Server OK: about ${inBox.toLocaleString()} parcels in ${where}. Too many to load at once; zoom in on the map to load them.`, 'good'); return; }
     say(`Server OK: ${inBox.toLocaleString()} parcels in ${where}. Loading them…`, 'muted');
     await fetchAll(src, `&geometry=${box.join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects`, n => say(`Loading ${n.toLocaleString()} of ${inBox.toLocaleString()}…`, 'muted'));
@@ -909,9 +938,9 @@ function renderSources() {
       ${src.custom && !inGeorgia(src.bbox) ? '<div class="small warn">This layer isn\'t in Georgia. Remove it.</div>' : ''}
       ${st.err ? `<div class="small warn">Couldn't load: ${esc(st.err)}</div>` : ''}
       ${src.custom && inGeorgia(src.bbox) ? `<div class="small muted">Covers: ${esc(coversText(src.bbox))}</div>` : ''}
-      ${src.custom && !st.feat.size && inGeorgia(src.bbox) ? `<div class="small" id="chk_${src.id}">${esc(st.check || '')}</div>` : ''}
+      ${src.custom && inGeorgia(src.bbox) ? `<div class="small" id="chk_${src.id}">${esc(st.check || '')}</div>` : ''}
       ${st.done ? countyMapLine(src) : ''}</div>
-      <div style="display:flex;flex-direction:column;gap:6px;flex:none">${src.download && !st.done ? `<button class="btn sm" data-save="${src.id}">Save county</button>` : ''}${src.custom && !st.feat.size && inGeorgia(src.bbox) ? `<button class="btn sm" data-chk="${src.id}">Check</button>` : ''}${src.custom ? `<button class="btn sm" data-rm="${src.id}">Remove</button>` : ''}</div></div>`; };
+      <div style="display:flex;flex-direction:column;gap:6px;flex:none">${src.download && !st.done ? `<button class="btn sm" data-save="${src.id}">Save county</button>` : ''}${src.custom && inGeorgia(src.bbox) ? `<button class="btn sm" data-chk="${src.id}">Check</button>` : ''}${src.custom ? `<button class="btn sm" data-rm="${src.id}">Remove</button>` : ''}</div></div>`; };
   const ctr = map.getCenter(), mineHere = PARCEL_SOURCES.some(s => s.custom && inGeorgia(s.bbox) && s.bbox && ctr.lng > s.bbox[0] && ctr.lng < s.bbox[2] && ctr.lat > s.bbox[1] && ctr.lat < s.bbox[3] && !LIVE[s.id]?.err);
   box.innerHTML = (here && !hereSrc && !mineHere ? `<div class="small warn">The map is on ${esc(here.n)} County, which has no free property lines yet. Try "Find another layer" below, or load a county file.</div>` : '') +
     (show.length ? show.map(row).join('') : '<div class="small muted">Nothing saved yet. Pan to your land and zoom in.</div>');
@@ -994,6 +1023,9 @@ async function findCounty() {
           if (!boxHit([e.xmin, e.ymin, e.xmax, e.ymax], cbb)) continue;
           const ic = await J(u + `/query?where=1%3D1&geometry=${cbb.join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&returnCountOnly=true&f=json`);
           inCounty = ic.count || 0; if (!inCounty) continue;
+          // The box around a county catches its neighbors' edges, so also test spots deep inside the county.
+          const cov = await coverageOf(u, gaC, J); if (cov != null && cov < 0.5) continue;
+          var coverage = cov;
         }
         // How current the records really are: the catalog's "updated" date is often just when someone edited the
         // description. Look inside the data for the newest edit, sale or tax-year value instead.
@@ -1002,7 +1034,7 @@ async function findCounty() {
         if (f.owner) { const sm = await J(u + `/query?where=1%3D1&outFields=${encodeURIComponent(f.owner)}&returnGeometry=false&resultRecordCount=6&f=json`); sample = (sm.features || []).map(x => clean(x.attributes[f.owner])).filter(v => v && v.length > 3 && /[a-z]{2}/i.test(v)).slice(0, 2); if (!sample.length) f.owner = null; }
         const cx = (e.xmin + e.xmax) / 2, cy = (e.ymin + e.ymax) / 2, inGA = cx > -85.7 && cx < -80.7 && cy > 30.3 && cy < 35.1;
         if (!cbb && !inGA) continue; // Georgia only: other states' layers can't show your land
-        cands.push({title: it.title, pub: it.owner, url: u, count: cnt.count, inCounty, f, dataAsOf, caps, bbox: [e.xmin, e.ymin, e.xmax, e.ymax], edited: info.editingInfo?.lastEditDate || it.modified, sample, inGA, gaC});
+        cands.push({title: it.title, pub: it.owner, url: u, count: cnt.count, inCounty, coverage: cbb ? coverage : null, f, dataAsOf, caps, bbox: [e.xmin, e.ymin, e.xmax, e.ymax], edited: info.editingInfo?.lastEditDate || it.modified, sample, inGA, gaC});
         progress();
       }
     } catch (e) {}
@@ -1046,7 +1078,7 @@ function renderFind(cands, {done, where, gaC, raw, checked = 0, total = 0}) {
     return;
   }
   box.innerHTML = status + pool.slice(0, 8).map((c, i) => `<div class="camrow" style="cursor:default;padding:9px 10px;align-items:flex-start"><div class="grow">
-      <div class="nm">${esc(c.title)}</div><div class="small muted">by ${esc(c.pub)} · ${c.inCounty != null ? `about ${c.inCounty.toLocaleString()} parcels in ${esc(gaC.n)} County${c.count > c.inCounty * 1.3 ? ` (layer covers a wider area, ${c.count.toLocaleString()} total)` : ''}` : c.count.toLocaleString() + ' parcels'}</div>
+      <div class="nm">${esc(c.title)}</div><div class="small muted">by ${esc(c.pub)} · ${c.inCounty != null ? `covers ${c.coverage != null ? Math.round(c.coverage * 100) + '% of ' : ''}${esc(gaC.n)} County${c.count > c.inCounty * 1.3 ? ` (part of a wider layer, ${c.count.toLocaleString()} parcels)` : ''}` : c.count.toLocaleString() + ' parcels'}</div>
       <div class="small">${c.dataAsOf ? `Data: <b>${esc(c.dataAsOf.label)}</b>` : c.edited ? `Listing updated ${new Date(c.edited).toLocaleDateString([], {month: 'short', year: 'numeric'})} <span class="muted">(data date unknown)</span>` : ''}${i === 0 && pool.length > 1 ? ' · <span class="good">newest</span>' : ''}</div>
       <div class="small">${c.sample.length ? `<span class="good">Owner names ✓</span> <span class="muted">e.g. ${esc(c.sample[0])}</span>` : '<span class="warn">Lines only, no owner names</span>'}</div></div>
       <button class="btn sm primary" data-use="${i}">Use</button></div>`).join('') +
