@@ -913,11 +913,14 @@ async function findCounty() {
           const ic = await J(u + `/query?where=1%3D1&geometry=${cbb.join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&returnCountOnly=true&f=json`);
           inCounty = ic.count || 0; if (!inCounty) continue;
         }
+        // How current the records really are: the catalog's "updated" date is often just when someone edited the
+        // description. Look inside the data for the newest edit, sale or tax-year value instead.
+        const dataAsOf = await newestInData(u, info.fields || [], J).catch(() => null);
         let sample = [];
         if (f.owner) { const sm = await J(u + `/query?where=1%3D1&outFields=${encodeURIComponent(f.owner)}&returnGeometry=false&resultRecordCount=6&f=json`); sample = (sm.features || []).map(x => clean(x.attributes[f.owner])).filter(v => v && v.length > 3 && /[a-z]{2}/i.test(v)).slice(0, 2); if (!sample.length) f.owner = null; }
         const cx = (e.xmin + e.xmax) / 2, cy = (e.ymin + e.ymax) / 2, inGA = cx > -85.7 && cx < -80.7 && cy > 30.3 && cy < 35.1;
         if (!cbb && !inGA) continue; // Georgia only: other states' layers can't show your land
-        cands.push({title: it.title, pub: it.owner, url: u, count: cnt.count, inCounty, f, bbox: [e.xmin, e.ymin, e.xmax, e.ymax], edited: info.editingInfo?.lastEditDate || it.modified, sample, inGA, gaC});
+        cands.push({title: it.title, pub: it.owner, url: u, count: cnt.count, inCounty, f, dataAsOf, bbox: [e.xmin, e.ymin, e.xmax, e.ymax], edited: info.editingInfo?.lastEditDate || it.modified, sample, inGA, gaC});
         progress();
       }
     } catch (e) {}
@@ -930,9 +933,30 @@ async function findCounty() {
   renderFind(cands, {done: true, where, gaC, raw});
 }
 let findRun = 0; const findCache = {};
+// Newest date found in a layer's records: edit/update dates first, then sale/deed dates, then a tax-year number.
+async function newestInData(u, fields, J) {
+  const now = Date.now(), pickF = (rx, type) => fields.filter(f => rx.test(f.name) && (!type || f.type === type)).slice(0, 2);
+  const tries = [
+    {kind: 'edited', fs: pickF(/edit|updat|modif|revis|last_?chg|load_?date|import/i, 'esriFieldTypeDate')},
+    {kind: 'sale', fs: pickF(/sale|deed|sold|transfer|convey|record/i, 'esriFieldTypeDate')},
+    {kind: 'year', fs: pickF(/tax_?yr|taxyear|tax_?year|roll_?yr|rollyear|digest|^yr$|^year$/i)},
+  ];
+  for (const {kind, fs} of tries) for (const fl of fs) {
+    const st = encodeURIComponent(JSON.stringify([{statisticType: 'max', onStatisticField: fl.name, outStatisticFieldName: 'm'}]));
+    const j = await J(`${u}/query?where=1%3D1&outStatistics=${st}&f=json`);
+    let v = j.features?.[0]?.attributes?.m ?? j.features?.[0]?.attributes?.M;
+    if (v == null) continue;
+    if (kind === 'year') { v = parseInt(v); if (v < 1990 || v > new Date().getFullYear() + 1) continue; return {t: Date.UTC(v, 0, 1), kind, label: `tax year ${v}`}; }
+    if (typeof v !== 'number' || v > now + 86400e3 * 31 || v < Date.UTC(1990, 0, 1)) continue; // skip junk like 2099 placeholders
+    const d = new Date(v).toLocaleDateString([], {month: 'short', year: 'numeric'});
+    return {t: v, kind, label: kind === 'edited' ? `records edited ${d}` : `newest sale ${d}`};
+  }
+  return null;
+}
 function renderFind(cands, {done, where, gaC, raw, checked = 0, total = 0}) {
   const box = $('#findResults');
-  const pool = cands.slice().sort((a, b) => (!!b.sample.length - !!a.sample.length) || (!!b.f.owner - !!a.f.owner) || (b.edited - a.edited));
+  const fresh = c => c.dataAsOf ? c.dataAsOf.t : (c.edited || 0);
+  const pool = cands.slice().sort((a, b) => (!!b.sample.length - !!a.sample.length) || (!!b.f.owner - !!a.f.owner) || (fresh(b) - fresh(a)));
   findCands = pool;
   const status = done ? '' : `<div class="small muted">Checking layers… ${checked} of ${total}${pool.length ? '. Usable ones show as they\'re found.' : ''}</div>`;
   if (!pool.length) {
@@ -940,10 +964,11 @@ function renderFind(cands, {done, where, gaC, raw, checked = 0, total = 0}) {
     return;
   }
   box.innerHTML = status + pool.slice(0, 8).map((c, i) => `<div class="camrow" style="cursor:default;padding:9px 10px;align-items:flex-start"><div class="grow">
-      <div class="nm">${esc(c.title)}</div><div class="small muted">by ${esc(c.pub)} · ${c.inCounty != null ? `about ${c.inCounty.toLocaleString()} parcels in ${esc(gaC.n)} County${c.count > c.inCounty * 1.3 ? ` (layer covers a wider area, ${c.count.toLocaleString()} total)` : ''}` : c.count.toLocaleString() + ' parcels'}${c.edited ? ' · updated ' + new Date(c.edited).toLocaleDateString([], {month: 'short', year: 'numeric'}) : ''}</div>
+      <div class="nm">${esc(c.title)}</div><div class="small muted">by ${esc(c.pub)} · ${c.inCounty != null ? `about ${c.inCounty.toLocaleString()} parcels in ${esc(gaC.n)} County${c.count > c.inCounty * 1.3 ? ` (layer covers a wider area, ${c.count.toLocaleString()} total)` : ''}` : c.count.toLocaleString() + ' parcels'}</div>
+      <div class="small">${c.dataAsOf ? `Data: <b>${esc(c.dataAsOf.label)}</b>` : c.edited ? `Listing updated ${new Date(c.edited).toLocaleDateString([], {month: 'short', year: 'numeric'})} <span class="muted">(data date unknown)</span>` : ''}${i === 0 && pool.length > 1 ? ' · <span class="good">newest</span>' : ''}</div>
       <div class="small">${c.sample.length ? `<span class="good">Owner names ✓</span> <span class="muted">e.g. ${esc(c.sample[0])}</span>` : '<span class="warn">Lines only, no owner names</span>'}</div></div>
       <button class="btn sm primary" data-use="${i}">Use</button></div>`).join('') +
-    (done ? '<div class="small muted">These are layers that counties, regional commissions, and others have shared publicly. Pick the newest one with owner names. After you add it, the map jumps to the county so you can check it covers the right area.</div>' : '');
+    (done ? '<div class="small muted">These are layers that counties, regional commissions, and others have shared publicly, newest data first. Owner names can be out of date in older layers; the county tax assessor (qPublic) has the current owner. Once added, the app re-downloads a layer on its own whenever its publisher posts newer data. After you add it, the map jumps to the county so you can check it covers the right area.</div>' : '');
   box.querySelectorAll('[data-use]').forEach(b => b.onclick = () => { findRun++; useCand(findCands[+b.dataset.use], raw); });
 }
 function useCand(c, label) {
