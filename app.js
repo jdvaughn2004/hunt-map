@@ -861,15 +861,24 @@ async function findCounty() {
   const name = raw.replace(/\s*county\s*/i, ' ').trim();
   box.innerHTML = '<div class="small muted">Searching public map layers… (10–20 seconds)</div>';
   const J = u => fetch(u).then(r => r.json());
-  const seen = new Set(), items = [];
-  for (const q of [`${name} parcels`, `${name} county tax parcels`, `${name} GA parcels`, `${name} County Georgia`]) {
+  const seen = new Set(), items = [], key = name.toLowerCase();
+  // The Georgia county being asked about, with its outline box. Many county names exist in several states
+  // (Crawford is in GA, AR, PA, OH...), so everything below is checked against this box.
+  const gaC = GA.find(c => c.n.toLowerCase() === key), cbb = gaC ? gaC.b : null;
+  const searches = [`${name} parcels`, `${name} county tax parcels`, `${name} GA parcels`, `${name} County Georgia`].map(q => ({q}));
+  // Also ask for any parcel layer whose area covers the county, which finds regional layers that don't say the county's name.
+  if (cbb) ['parcels', 'tax parcels', 'parcel'].forEach(q => searches.push({q, bbox: cbb}));
+  for (const {q, bbox} of searches) {
     try {
-      const j = await J('https://www.arcgis.com/sharing/rest/search?f=json&num=40&q=' + encodeURIComponent(q + ' type:"Feature Service" access:public'));
+      const j = await J('https://www.arcgis.com/sharing/rest/search?f=json&num=40&q=' + encodeURIComponent(q + ' type:"Feature Service" access:public') + (bbox ? '&bbox=' + bbox.join(',') : ''));
       for (const it of j.results || []) if (it.url && !seen.has(it.url)) { seen.add(it.url); items.push(it); }
     } catch (e) {}
   }
-  const key = name.toLowerCase();
-  const rel = items.filter(it => [it.title, it.snippet, it.name, (it.tags || []).join(' ')].join(' ').toLowerCase().includes(key)).slice(0, 14);
+  const boxHit = (a, b) => a && b && a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+  const itemBox = it => Array.isArray(it.extent) && it.extent.length === 2 ? [it.extent[0][0], it.extent[0][1], it.extent[1][0], it.extent[1][1]] : null;
+  const named = it => [it.title, it.snippet, it.name, (it.tags || []).join(' ')].join(' ').toLowerCase().includes(key);
+  const rel = items.filter(it => cbb ? (itemBox(it) ? boxHit(itemBox(it), cbb) : named(it)) : named(it))
+    .sort((a, b) => named(b) - named(a)).slice(0, 18);
   const cands = [];
   await Promise.all(rel.map(async it => {
     try {
@@ -888,20 +897,28 @@ async function findCounty() {
         if (!f.id && !f.owner && !f.acres) continue;
         const [cnt, ext] = await Promise.all([J(u + '/query?where=1%3D1&returnCountOnly=true&f=json'), J(u + '/query?where=1%3D1&returnExtentOnly=true&outSR=4326&f=json')]);
         const e = ext.extent; if (!e || !isFinite(e.xmin) || !cnt.count) continue;
+        // How many of its parcels are actually in this Georgia county (by the county's box; edges can catch a few neighbors).
+        let inCounty = null;
+        if (cbb) {
+          if (!boxHit([e.xmin, e.ymin, e.xmax, e.ymax], cbb)) continue;
+          const ic = await J(u + `/query?where=1%3D1&geometry=${cbb.join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&returnCountOnly=true&f=json`);
+          inCounty = ic.count || 0; if (!inCounty) continue;
+        }
         let sample = [];
         if (f.owner) { const sm = await J(u + `/query?where=1%3D1&outFields=${encodeURIComponent(f.owner)}&returnGeometry=false&resultRecordCount=6&f=json`); sample = (sm.features || []).map(x => clean(x.attributes[f.owner])).filter(v => v && v.length > 3 && /[a-z]{2}/i.test(v)).slice(0, 2); if (!sample.length) f.owner = null; }
         const cx = (e.xmin + e.xmax) / 2, cy = (e.ymin + e.ymax) / 2, inGA = cx > -85.7 && cx < -80.7 && cy > 30.3 && cy < 35.1;
-        cands.push({title: it.title, pub: it.owner, url: u, count: cnt.count, f, bbox: [e.xmin, e.ymin, e.xmax, e.ymax], edited: info.editingInfo?.lastEditDate || it.modified, sample, inGA});
+        cands.push({title: it.title, pub: it.owner, url: u, count: cnt.count, inCounty, f, bbox: [e.xmin, e.ymin, e.xmax, e.ymax], edited: info.editingInfo?.lastEditDate || it.modified, sample, inGA, gaC});
       }
     } catch (e) {}
   }));
-  // Georgia only (there are Grady Counties in other states too); fall back to anything if Georgia has none.
-  const ga = cands.filter(c => c.inGA), pool = ga.length ? ga : cands;
+  // Georgia only. Layers from other states with the same county name are never offered: they can't show your land.
+  const pool = cbb ? cands : cands.filter(c => c.inGA);
   pool.sort((a, b) => (!!b.sample.length - !!a.sample.length) || (!!b.f.owner - !!a.f.owner) || (b.edited - a.edited));
   findCands = pool;
-  if (!pool.length) { box.innerHTML = `<div class="small muted">No free public parcel layer found for "${esc(raw)}". You can still load a purchased county file below.</div>`; return; }
-  box.innerHTML = (ga.length ? '' : '<div class="small warn">Nothing found in Georgia. These are from other states:</div>') + pool.slice(0, 8).map((c, i) => `<div class="camrow" style="cursor:default;padding:9px 10px;align-items:flex-start"><div class="grow">
-      <div class="nm">${esc(c.title)}</div><div class="small muted">by ${esc(c.pub)} · ${c.count.toLocaleString()} parcels${c.edited ? ' · updated ' + new Date(c.edited).toLocaleDateString([], {month: 'short', year: 'numeric'}) : ''}</div>
+  const where = gaC ? `${gaC.n} County, Georgia` : `"${esc(raw)}" in Georgia`;
+  if (!pool.length) { box.innerHTML = `<div class="small muted">No free public parcel layer covers ${where}.${gaC ? '' : ' Check the spelling of the county name.'} Layers with the same county name in other states are left out, since they can't show your land. You can still load a purchased county file below (Regrid and others sell single counties).</div>`; return; }
+  box.innerHTML = pool.slice(0, 8).map((c, i) => `<div class="camrow" style="cursor:default;padding:9px 10px;align-items:flex-start"><div class="grow">
+      <div class="nm">${esc(c.title)}</div><div class="small muted">by ${esc(c.pub)} · ${c.inCounty != null ? `about ${c.inCounty.toLocaleString()} parcels in ${esc(gaC.n)} County${c.count > c.inCounty * 1.3 ? ` (layer covers a wider area, ${c.count.toLocaleString()} total)` : ''}` : c.count.toLocaleString() + ' parcels'}${c.edited ? ' · updated ' + new Date(c.edited).toLocaleDateString([], {month: 'short', year: 'numeric'}) : ''}</div>
       <div class="small">${c.sample.length ? `<span class="good">Owner names ✓</span> <span class="muted">e.g. ${esc(c.sample[0])}</span>` : '<span class="warn">Lines only, no owner names</span>'}</div></div>
       <button class="btn sm primary" data-use="${i}">Use</button></div>`).join('') +
     '<div class="small muted">These are layers that counties, regional commissions, and others have shared publicly. Pick the newest one with owner names. After you add it, the map jumps there so you can check it covers the right area.</div>';
@@ -909,13 +926,13 @@ async function findCounty() {
 }
 function useCand(c, label) {
   const area = Math.max((c.bbox[2] - c.bbox[0]) * (c.bbox[3] - c.bbox[1]), 0.005), dense = c.count / area > 300000;
-  const nm = /county/i.test(label) ? label.replace(/\b\w/g, ch => ch.toUpperCase()) : label.replace(/\b\w/g, ch => ch.toUpperCase()) + ' County';
+  const nm = c.gaC ? c.gaC.n + ' County' : /county/i.test(label) ? label.replace(/\b\w/g, ch => ch.toUpperCase()) : label.replace(/\b\w/g, ch => ch.toUpperCase()) + ' County';
   const cfg = {id: 'c_' + uid(), name: nm, by: c.pub, url: c.url, fields: '*', bbox: c.bbox, minZoom: dense ? 15 : 13, cell: dense ? 0.008 : 0.03, download: c.count <= 30000, f: c.f, custom: true};
   ls.set('customSrc', [...ls.get('customSrc', []), cfg]);
   const src = makeCustom(cfg); PARCEL_SOURCES.push(src); initLive(src);
   $('#findResults').innerHTML = ''; $('#findCounty').value = '';
   renderSources(); showPage('map');
-  map.fitBounds([[c.bbox[1], c.bbox[0]], [c.bbox[3], c.bbox[2]]]);
+  const fb = c.gaC ? c.gaC.b : c.bbox; map.fitBounds([[fb[1], fb[0]], [fb[3], fb[2]]]);
   toast(`${nm} added. Zoom in to see property lines.`, 4000);
 }
 map.on('moveend', () => loadLiveParcels());
