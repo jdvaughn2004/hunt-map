@@ -858,29 +858,38 @@ async function findCounty() {
   const raw = $('#findCounty').value.trim(), box = $('#findResults');
   if (raw.length < 3) return toast('Type a county name');
   if (!navigator.onLine) return toast('Needs signal');
-  const name = raw.replace(/\s*county\s*/i, ' ').trim();
-  box.innerHTML = '<div class="small muted">Searching public map layers… (10–20 seconds)</div>';
-  const J = u => fetch(u).then(r => r.json());
-  const seen = new Set(), items = [], key = name.toLowerCase();
+  const name = raw.replace(/\s*county\s*/i, ' ').trim(), key = name.toLowerCase(), run = ++findRun;
   // The Georgia county being asked about, with its outline box. Many county names exist in several states
   // (Crawford is in GA, AR, PA, OH...), so everything below is checked against this box.
   const gaC = GA.find(c => c.n.toLowerCase() === key), cbb = gaC ? gaC.b : null;
+  const where = gaC ? `${gaC.n} County, Georgia` : `"${esc(raw)}" in Georgia`;
+  if (findCache[key] && Date.now() - findCache[key].t < 30 * 60e3) { findCands = findCache[key].cands; return renderFind(findCands, {done: true, where, gaC, raw}); }
+  // Every request gives up after 8 s, so one slow county server can't hold up the rest.
+  const J = u => { const ac = new AbortController(), t = setTimeout(() => ac.abort(), 8000);
+    return fetch(u, {signal: ac.signal}).then(r => r.json()).finally(() => clearTimeout(t)); };
+  const stale = () => run !== findRun;
+  box.innerHTML = '<div class="small muted">Searching public map layers…</div>';
   const searches = [`${name} parcels`, `${name} county tax parcels`, `${name} GA parcels`, `${name} County Georgia`].map(q => ({q}));
   // Also ask for any parcel layer whose area covers the county, which finds regional layers that don't say the county's name.
   if (cbb) ['parcels', 'tax parcels', 'parcel'].forEach(q => searches.push({q, bbox: cbb}));
-  for (const {q, bbox} of searches) {
+  const seen = new Set(), items = [];
+  await Promise.all(searches.map(async ({q, bbox}) => {
     try {
       const j = await J('https://www.arcgis.com/sharing/rest/search?f=json&num=40&q=' + encodeURIComponent(q + ' type:"Feature Service" access:public') + (bbox ? '&bbox=' + bbox.join(',') : ''));
       for (const it of j.results || []) if (it.url && !seen.has(it.url)) { seen.add(it.url); items.push(it); }
     } catch (e) {}
-  }
+  }));
+  if (stale()) return;
   const boxHit = (a, b) => a && b && a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
   const itemBox = it => Array.isArray(it.extent) && it.extent.length === 2 ? [it.extent[0][0], it.extent[0][1], it.extent[1][0], it.extent[1][1]] : null;
   const named = it => [it.title, it.snippet, it.name, (it.tags || []).join(' ')].join(' ').toLowerCase().includes(key);
+  // Throw out anything whose catalog area is nowhere near the county before checking it in detail.
   const rel = items.filter(it => cbb ? (itemBox(it) ? boxHit(itemBox(it), cbb) : named(it)) : named(it))
     .sort((a, b) => named(b) - named(a)).slice(0, 18);
-  const cands = [];
-  await Promise.all(rel.map(async it => {
+  const cands = []; let checked = 0;
+  const progress = () => { if (!stale()) renderFind(cands, {done: false, where, gaC, raw, checked, total: rel.length}); };
+  progress();
+  const checkItem = async it => {
     try {
       const base = it.url.replace(/\/$/, '');
       const svc = await J(base + '?f=json');
@@ -907,22 +916,35 @@ async function findCounty() {
         let sample = [];
         if (f.owner) { const sm = await J(u + `/query?where=1%3D1&outFields=${encodeURIComponent(f.owner)}&returnGeometry=false&resultRecordCount=6&f=json`); sample = (sm.features || []).map(x => clean(x.attributes[f.owner])).filter(v => v && v.length > 3 && /[a-z]{2}/i.test(v)).slice(0, 2); if (!sample.length) f.owner = null; }
         const cx = (e.xmin + e.xmax) / 2, cy = (e.ymin + e.ymax) / 2, inGA = cx > -85.7 && cx < -80.7 && cy > 30.3 && cy < 35.1;
+        if (!cbb && !inGA) continue; // Georgia only: other states' layers can't show your land
         cands.push({title: it.title, pub: it.owner, url: u, count: cnt.count, inCounty, f, bbox: [e.xmin, e.ymin, e.xmax, e.ymax], edited: info.editingInfo?.lastEditDate || it.modified, sample, inGA, gaC});
+        progress();
       }
     } catch (e) {}
-  }));
-  // Georgia only. Layers from other states with the same county name are never offered: they can't show your land.
-  const pool = cbb ? cands : cands.filter(c => c.inGA);
-  pool.sort((a, b) => (!!b.sample.length - !!a.sample.length) || (!!b.f.owner - !!a.f.owner) || (b.edited - a.edited));
+    checked++; progress();
+  };
+  // Check several layers at once, but not all 18 together (phones and county servers both do better that way).
+  const q = rel.slice(); await Promise.all(Array.from({length: 6}, async () => { while (q.length && !stale()) await checkItem(q.shift()); }));
+  if (stale()) return;
+  findCache[key] = {t: Date.now(), cands}; findCands = cands;
+  renderFind(cands, {done: true, where, gaC, raw});
+}
+let findRun = 0; const findCache = {};
+function renderFind(cands, {done, where, gaC, raw, checked = 0, total = 0}) {
+  const box = $('#findResults');
+  const pool = cands.slice().sort((a, b) => (!!b.sample.length - !!a.sample.length) || (!!b.f.owner - !!a.f.owner) || (b.edited - a.edited));
   findCands = pool;
-  const where = gaC ? `${gaC.n} County, Georgia` : `"${esc(raw)}" in Georgia`;
-  if (!pool.length) { box.innerHTML = `<div class="small muted">No free public parcel layer covers ${where}.${gaC ? '' : ' Check the spelling of the county name.'} Layers with the same county name in other states are left out, since they can't show your land. You can still load a purchased county file below (Regrid and others sell single counties).</div>`; return; }
-  box.innerHTML = pool.slice(0, 8).map((c, i) => `<div class="camrow" style="cursor:default;padding:9px 10px;align-items:flex-start"><div class="grow">
+  const status = done ? '' : `<div class="small muted">Checking layers… ${checked} of ${total}${pool.length ? '. Usable ones show as they\'re found.' : ''}</div>`;
+  if (!pool.length) {
+    box.innerHTML = status || `<div class="small muted">No free public parcel layer covers ${where}.${gaC ? '' : ' Check the spelling of the county name.'} Layers with the same county name in other states are left out, since they can't show your land. You can still load a purchased county file below (Regrid and others sell single counties).</div>`;
+    return;
+  }
+  box.innerHTML = status + pool.slice(0, 8).map((c, i) => `<div class="camrow" style="cursor:default;padding:9px 10px;align-items:flex-start"><div class="grow">
       <div class="nm">${esc(c.title)}</div><div class="small muted">by ${esc(c.pub)} · ${c.inCounty != null ? `about ${c.inCounty.toLocaleString()} parcels in ${esc(gaC.n)} County${c.count > c.inCounty * 1.3 ? ` (layer covers a wider area, ${c.count.toLocaleString()} total)` : ''}` : c.count.toLocaleString() + ' parcels'}${c.edited ? ' · updated ' + new Date(c.edited).toLocaleDateString([], {month: 'short', year: 'numeric'}) : ''}</div>
       <div class="small">${c.sample.length ? `<span class="good">Owner names ✓</span> <span class="muted">e.g. ${esc(c.sample[0])}</span>` : '<span class="warn">Lines only, no owner names</span>'}</div></div>
       <button class="btn sm primary" data-use="${i}">Use</button></div>`).join('') +
-    '<div class="small muted">These are layers that counties, regional commissions, and others have shared publicly. Pick the newest one with owner names. After you add it, the map jumps there so you can check it covers the right area.</div>';
-  box.querySelectorAll('[data-use]').forEach(b => b.onclick = () => useCand(findCands[+b.dataset.use], raw));
+    (done ? '<div class="small muted">These are layers that counties, regional commissions, and others have shared publicly. Pick the newest one with owner names. After you add it, the map jumps to the county so you can check it covers the right area.</div>' : '');
+  box.querySelectorAll('[data-use]').forEach(b => b.onclick = () => { findRun++; useCand(findCands[+b.dataset.use], raw); });
 }
 function useCand(c, label) {
   const area = Math.max((c.bbox[2] - c.bbox[0]) * (c.bbox[3] - c.bbox[1]), 0.005), dense = c.count / area > 300000;
