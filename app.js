@@ -232,13 +232,15 @@ function placeAt(m, z) {
   gest.cur = {c, z};
   // A long pinch otherwise shows the starting pictures and property lines blown up 16-30x, which costs iPhone
   // a lot of graphics memory. Every 2 zoom levels, redraw everything at the current zoom and carry on.
-  if (settleZ == null) settleZ = z;
-  else if (Math.abs(z - settleZ) >= 2) { settleZ = z; map._moveEnd(true); map._moveStart(true, false); }
+  // Zooming out only shrinks things, so no settle is needed (it just did heavy redraws mid-gesture).
+  if (settleZ == null || z < settleZ) settleZ = z;
+  else if (z - settleZ >= 2 && now0() - lastSettle > 500) { settleZ = z; lastSettle = now0(); map._moveEnd(true); map._moveStart(true, false); }
   // Re-pick and re-fit the property names while the fingers are still moving, not only after they lift.
-  const now = performance.now();
-  if (now - lastLiveLabels > 200) { lastLiveLabels = now; try { renderOwnerLabels(); } catch (e) {} }
+  // Skipped while zooming fast (names would be gone a moment later anyway); slow pinches, pans and twists still update.
+  const now = performance.now(), dz = Math.abs(z - (gest.lastZ ?? z)); gest.lastZ = z;
+  if (now - lastLiveLabels > 300 && dz < 0.04) { lastLiveLabels = now; try { renderOwnerLabels(); } catch (e) {} }
 }
-let lastLiveLabels = 0, pendingPlace = null, placeRaf = 0, settleZ = null;
+let lastLiveLabels = 0, pendingPlace = null, placeRaf = 0, settleZ = null, lastSettle = 0; const now0 = () => performance.now();
 function endGesture() {
   const g = gest; gest = null; settleZ = null;
   if (!g || !g.moved || !g.cur) { flushAfterGesture(); return; }
@@ -366,11 +368,11 @@ function zoomHint_() {
 }
 map.on('moveend', () => zoomHint());
 // Thousands of parcel outlines are unreadable and heavy when zoomed far out, so hide them below zoom 11.
-const PARCEL_MIN_Z = 11;
+const PARCEL_MIN_Z = 12; // farther out, lines are too dense to read and costly to draw
 function syncParcelVisibility() { try { syncParcelVisibility_(); } catch (e) {} }
 function syncParcelVisibility_() {
   const want = S.showParcels && map.getZoom() >= PARCEL_MIN_Z;
-  if (want && !map.hasLayer(parcelLayer)) parcelLayer.addTo(map);
+  if (want && !map.hasLayer(parcelLayer)) { parcelLayer.addTo(map); cullSoon(); }
   if (!want && map.hasLayer(parcelLayer)) map.removeLayer(parcelLayer);
 }
 map.on('zoomend', () => syncParcelVisibility());
@@ -692,7 +694,7 @@ const liveIndex = [];
 function initLive(src) {
   LIVE[src.id] = {feat: new Map(), cells: new Set(), done: false, layer: L.geoJSON(null, {
     style: {color: '#ffd400', weight: 2, opacity: .95, fillColor: '#ffd400', fillOpacity: .03},
-    onEachFeature: (f, l) => { l.bindPopup(() => parcelPopup(f)); liveIndex.push({f, l, src: src.id}); }
+    onEachFeature: (f, l) => { l.bindPopup(() => parcelPopup(f)); l._cullGroup = LIVE[src.id].layer; liveIndex.push({f, l, src: src.id}); }
   })};
   LIVE[src.id].layer.addTo(parcelLayer);
 }
@@ -711,7 +713,7 @@ function addLive(src, feats, cached) {
     if (!nf || st.feat.has(nf.id)) continue;
     st.feat.set(nf.id, nf); fresh.push(nf);
   }
-  if (fresh.length) afterGesture(() => { st.layer.addData(fresh); updateParcelHere(); scheduleOwnerLabels(); });
+  if (fresh.length) afterGesture(() => { st.layer.addData(fresh); cullSoon(); updateParcelHere(); scheduleOwnerLabels(); });
   return fresh.length;
 }
 const saveLiveT = {};
@@ -817,7 +819,7 @@ async function refreshSource(src, ver) {
     if (!fresh.size) throw new Error('no parcels came back');
     st.layer.clearLayers();
     for (let k = liveIndex.length - 1; k >= 0; k--) if (liveIndex[k].src === src.id) liveIndex.splice(k, 1);
-    st.feat = fresh; st.layer.addData([...fresh.values()]);
+    st.feat = fresh; st.layer.addData([...fresh.values()]); cullSoon();
     Object.assign(st, {ver, url: src.url, savedAt: Date.now()}); saveLive(src);
     updateParcelHere(); scheduleOwnerLabels();
     toast(`${src.name}: newer property data saved`, 3500);
@@ -1189,6 +1191,24 @@ function updateParcelHere() {
 }
 /* ---------- owner names on big tracts ---------- */
 const ownerLabelLayer = L.layerGroup().addTo(parcelLayer);
+/* Only parcels near the screen stay in the map's drawing. Every parcel stays saved on the phone (and in
+   liveIndex for search and "you're in this parcel"), but the map library recalculates every point of every
+   drawn parcel each time the zoom settles; with tens of thousands across several counties, a fast pinch made
+   that spike hard enough for iPhone to close the app. */
+function cullParcels() {
+  if (!map.hasLayer(parcelLayer)) return;
+  const b = map.getBounds().pad(0.3), w = b.getWest(), e = b.getEast(), so = b.getSouth(), n = b.getNorth();
+  for (const x of liveIndex) {
+    const g = x.l._cullGroup; if (!g) continue;
+    const bb = bbOf(x.f), want = !(bb[2] < w || bb[0] > e || bb[3] < so || bb[1] > n), on = g.hasLayer(x.l);
+    if (want && !on) g.addLayer(x.l); else if (!want && on && !x.l.isPopupOpen()) g.removeLayer(x.l);
+  }
+}
+let cullT = null; function cullSoon() { clearTimeout(cullT); cullT = setTimeout(() => { try { cullParcels(); } catch (e) {} }, 30); }
+map.on('moveend', cullSoon);
+// Opening a parcel that was culled (from search, say) puts it back first.
+const _openPop = L.Layer.prototype.openPopup;
+L.Layer.prototype.openPopup = function () { if (!this._map && this._cullGroup && map.hasLayer(parcelLayer)) this._cullGroup.addLayer(this); return _openPop.apply(this, arguments); };
 const OWNER_LABEL_MIN_Z = 13, OWNER_LABEL_MAX = 120;
 function bbOf(f) {
   if (f._bb) return f._bb;
