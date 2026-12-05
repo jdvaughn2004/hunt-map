@@ -891,6 +891,8 @@ async function coverageOf(url, c, J) {
   return hits.filter(Boolean).length / pts.length;
 }
 // Which Georgia counties a layer's area touches (by county outline boxes), e.g. "Crawford, Peach, Bibb".
+// Even Georgia's smallest counties have a couple thousand parcels; fewer than this in a county means it's not a parcel map.
+const MIN_COUNTY_PARCELS = 300;
 function coversText(bb) {
   if (!bb) return 'unknown area';
   const hit = GA.filter(c => c.b && c.b[0] < bb[2] && c.b[2] > bb[0] && c.b[1] < bb[3] && c.b[3] > bb[1]);
@@ -909,6 +911,7 @@ async function checkLayer(src, btn) {
     const inBox = (await getJ(`${src.url}/query?where=1%3D1&geometry=${box.join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&returnCountOnly=true&f=json`)).count;
     if (!total) { say('The server says this layer is empty. Remove it.', 'warn'); return; }
     if (!inBox) { say(`The server has ${total.toLocaleString()} parcels, but none in ${where}. Remove it.`, 'warn'); return; }
+    if (inBox < MIN_COUNTY_PARCELS) { say(`This layer has only ${inBox.toLocaleString()} shape${inBox === 1 ? '' : 's'} in ${where}, so it isn't a parcel map (a county has thousands). Remove it.`, 'warn'); return; }
     if (gaC) {
       const cov = await coverageOf(src.url, gaC, u => getJ(u));
       if (cov != null && cov < 0.5) {
@@ -920,7 +923,7 @@ async function checkLayer(src, btn) {
     say(`Server OK: ${inBox.toLocaleString()} parcels in ${where}. Loading them…`, 'muted');
     await fetchAll(src, `&geometry=${box.join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects`, n => say(`Loading ${n.toLocaleString()} of ${inBox.toLocaleString()}…`, 'muted'));
     saveLive(src);
-    say(st.feat.size ? `Loaded ${st.feat.size.toLocaleString()} parcels ✔` : `The server listed ${inBox.toLocaleString()} parcels but sent none back. It may block outside apps.`, st.feat.size ? 'good' : 'warn');
+    say(st.feat.size ? `Loaded ${st.feat.size.toLocaleString()} parcel${st.feat.size === 1 ? '' : 's'} ✔` : `The server listed ${inBox.toLocaleString()} parcels but sent none back. It may block outside apps.`, st.feat.size ? 'good' : 'warn');
     if (st.feat.size) setTimeout(renderSources, 1500);
   } catch (e) { say(`The server refused: ${String(e.message || e).slice(0, 100)}`, 'warn'); }
   finally { btn.disabled = false; }
@@ -1024,7 +1027,7 @@ async function findCounty() {
         if (cbb) {
           if (!boxHit([e.xmin, e.ymin, e.xmax, e.ymax], cbb)) continue;
           const ic = await J(u + `/query?where=1%3D1&geometry=${cbb.join(',')}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&returnCountOnly=true&f=json`);
-          inCounty = ic.count || 0; if (!inCounty) continue;
+          inCounty = ic.count || 0; if (inCounty < MIN_COUNTY_PARCELS) continue; // a few big shapes (a region outline, say) aren't a parcel map
           // The box around a county catches its neighbors' edges, so also test spots deep inside the county.
           const cov = await coverageOf(u, gaC, J); if (cov != null && cov < 0.5) continue;
           var coverage = cov;
