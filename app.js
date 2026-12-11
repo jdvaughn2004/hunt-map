@@ -1871,6 +1871,37 @@ $$('#baseSeg button').forEach(b => b.onclick = () => setBase(b.dataset.base));
 $('#chkParcels').checked = S.showParcels; $('#chkCone').checked = S.showCone; $('#chkLabels').checked = S.showLabels; $('#coneLen').value = String(S.coneLen);
 $('#chkParcels').onchange = e => { S.showParcels = e.target.checked; ls.set('showParcels', S.showParcels); syncParcelVisibility(); scheduleOwnerLabels(); loadLiveParcels(); zoomHint(); };
 $('#chkCone').onchange = e => { S.showCone = e.target.checked; ls.set('showCone', S.showCone); drawCone(); };
+/* ---------- optional overlay: Bibb County fire hydrants (Macon Water Authority, public layer) ---------- */
+const HYDRANTS = {url: 'https://services2.arcgis.com/zPFLSOZ5HzUzzTQb/ArcGIS/rest/services/FireTest5_WFL1/FeatureServer/0',
+  bbox: [-83.90, 32.65, -83.45, 33.00], minZoom: 14};
+const hydrantLayer = L.layerGroup(), hydrantSeen = new Set();
+let hydrantsOn = ls.get('hydrants', false), hydrantBusy = false;
+async function loadHydrants() {
+  if (!hydrantsOn || hydrantBusy || map.getZoom() < HYDRANTS.minZoom || !navigator.onLine) return;
+  const b = map.getBounds(), hb = HYDRANTS.bbox;
+  if (b.getEast() < hb[0] || b.getWest() > hb[2] || b.getNorth() < hb[1] || b.getSouth() > hb[3]) return;
+  hydrantBusy = true;
+  try {
+    const env = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map(v => v.toFixed(5)).join(',');
+    const j = await getJ(`${HYDRANTS.url}/query?where=1%3D1&geometry=${env}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=OBJECTID,HydrantID,FACILITYID&outSR=4326&resultRecordCount=2000&f=geojson`);
+    afterGesture(() => {
+      for (const f of j.features || []) {
+        const id = f.id ?? f.properties?.OBJECTID; if (id == null || hydrantSeen.has(id) || f.geometry?.type !== 'Point') continue;
+        hydrantSeen.add(id);
+        const [lng, lat] = f.geometry.coordinates, pr = f.properties || {}, tag = pr.HydrantID || pr.FACILITYID || '';
+        L.circleMarker([lat, lng], {radius: 5, color: '#fff', weight: 1.5, fillColor: '#e53935', fillOpacity: 1})
+          .bindPopup(`<b>🚒 Fire hydrant</b>${tag ? `<div class="small">ID ${esc(String(tag))}</div>` : ''}<div class="small muted">Macon Water Authority data</div>`).addTo(hydrantLayer);
+      }
+    });
+  } catch (e) { toast('Hydrant layer didn\'t load: ' + String(e.message || e).slice(0, 80)); }
+  finally { hydrantBusy = false; }
+}
+function syncHydrants() { if (hydrantsOn) { hydrantLayer.addTo(map); loadHydrants(); } else map.removeLayer(hydrantLayer); }
+map.on('moveend', () => loadHydrants());
+$('#chkHydrants').checked = hydrantsOn;
+$('#chkHydrants').onchange = e => { hydrantsOn = e.target.checked; ls.set('hydrants', hydrantsOn); syncHydrants();
+  if (hydrantsOn && map.getZoom() < HYDRANTS.minZoom) toast('Zoom in on Macon-Bibb to see hydrants'); };
+syncHydrants();
 $('#chkOwners').checked = S.ownerLabels; $('#labelMinAc').value = String(S.labelMinAc);
 $('#chkOwners').onchange = e => { S.ownerLabels = e.target.checked; ls.set('ownerLabels', S.ownerLabels); scheduleOwnerLabels(); };
 $('#labelMinAc').onchange = e => { S.labelMinAc = +e.target.value; ls.set('labelMinAc', S.labelMinAc); scheduleOwnerLabels(); };
