@@ -1886,19 +1886,31 @@ async function loadHydrants() {
   if (hydrantBusy) return; hydrantBusy = true; hydrantStatus('Loading hydrants…');
   const env = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map(v => v.toFixed(5)).join(',');
   const q = fmt => `${HYDRANTS.url}/query?where=1%3D1&geometry=${env}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=*&outSR=4326&resultRecordCount=2000&f=${fmt}`;
+  // Second source: hydrants people have mapped in OpenStreetMap (free; coverage varies street to street).
+  const osm = fetch('https://overpass-api.de/api/interpreter', {method: 'POST', body: 'data=' + encodeURIComponent(
+    `[out:json][timeout:20];node["emergency"="fire_hydrant"](${b.getSouth().toFixed(5)},${b.getWest().toFixed(5)},${b.getNorth().toFixed(5)},${b.getEast().toFixed(5)});out;`)})
+    .then(r => r.ok ? r.json() : {elements: []}).then(j => (j.elements || []).map(e => ({id: 'osm' + e.id, ll: [e.lat, e.lon], pr: {src: 'OpenStreetMap', HydrantID: e.tags?.ref || ''}}))).catch(() => []);
   try {
     let pts;
     try { const j = await getJ(q('geojson')); pts = (j.features || []).filter(f => f.geometry?.type === 'Point').map(f => ({id: f.id ?? f.properties?.OBJECTID, ll: [f.geometry.coordinates[1], f.geometry.coordinates[0]], pr: f.properties || {}})); }
     catch (e) { const j = await getJ(q('json')); pts = (j.features || []).filter(f => f.geometry && isFinite(f.geometry.x)).map(f => ({id: f.attributes?.OBJECTID ?? f.attributes?.FID, ll: [f.geometry.y, f.geometry.x], pr: f.attributes || {}})); }
+    const opts = await osm, mwa = pts.length; pts = pts.concat(opts);
     afterGesture(() => {
       for (const {id, ll, pr} of pts) {
         if (id == null || hydrantSeen.has(id)) continue; hydrantSeen.add(id);
         const tag = pr.HydrantID || pr.FACILITYID || pr.TAGNUM_INT || '';
         L.circleMarker(ll, {radius: 5, color: '#fff', weight: 1.5, fillColor: '#e53935', fillOpacity: 1})
-          .bindPopup(`<b>🚒 Fire hydrant</b>${tag ? `<div class="small">ID ${esc(String(tag))}</div>` : ''}<div class="small muted">Macon Water Authority data</div>`).addTo(hydrantLayer);
+          .bindPopup(`<b>🚒 Fire hydrant</b>${tag ? `<div class="small">ID ${esc(String(tag))}</div>` : ''}<div class="small muted">${pr.src === 'OpenStreetMap' ? 'OpenStreetMap data' : 'Macon Water Authority data'}</div>`).addTo(hydrantLayer);
       }
     });
-    hydrantStatus(pts.length ? `${pts.length} hydrant${pts.length === 1 ? '' : 's'} in this view` : 'The county\'s hydrant layer has none in this view.', pts.length ? 'good' : 'warn');
+    if (pts.length) hydrantStatus(`${pts.length} hydrant${pts.length === 1 ? '' : 's'} in this view (county ${mwa}, OpenStreetMap ${opts.length})`, 'good');
+    else {
+      // None here: say whether the county's layer is complete, or only a handful of points (a partial or test copy).
+      let total = null; try { total = (await getJ(`${HYDRANTS.url}/query?where=1%3D1&returnCountOnly=true&f=json`)).count; } catch (e) {}
+      hydrantStatus(total == null ? 'No hydrants found in this view.' : total < 500
+        ? `No hydrants here. The county's layer only holds ${total.toLocaleString()} hydrant${total === 1 ? '' : 's'} in total, so it's a partial copy, not the full Macon map.`
+        : `No hydrants in this view (the county's layer has ${total.toLocaleString()} in total, none mapped here, and none in OpenStreetMap).`, 'warn');
+    }
   } catch (e) { hydrantStatus('The county\'s hydrant layer didn\'t answer: ' + String(e.message || e).slice(0, 90), 'warn'); }
   finally { hydrantBusy = false; }
 }
