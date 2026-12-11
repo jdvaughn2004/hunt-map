@@ -1876,31 +1876,37 @@ const HYDRANTS = {url: 'https://services2.arcgis.com/zPFLSOZ5HzUzzTQb/ArcGIS/res
   bbox: [-83.90, 32.65, -83.45, 33.00], minZoom: 14};
 const hydrantLayer = L.layerGroup(), hydrantSeen = new Set();
 let hydrantsOn = ls.get('hydrants', false), hydrantBusy = false;
+function hydrantStatus(t, cls) { const el = $('#hydStatus'); if (el) { el.textContent = t; el.className = 'small ' + (cls || 'muted'); el.style.display = t ? 'block' : 'none'; } }
 async function loadHydrants() {
-  if (!hydrantsOn || hydrantBusy || map.getZoom() < HYDRANTS.minZoom || !navigator.onLine) return;
+  if (!hydrantsOn) return hydrantStatus('');
+  if (map.getZoom() < HYDRANTS.minZoom) return hydrantStatus('Zoom in closer to see hydrants (street level).');
+  if (!navigator.onLine) return hydrantStatus('Needs signal.', 'warn');
   const b = map.getBounds(), hb = HYDRANTS.bbox;
-  if (b.getEast() < hb[0] || b.getWest() > hb[2] || b.getNorth() < hb[1] || b.getSouth() > hb[3]) return;
-  hydrantBusy = true;
+  if (b.getEast() < hb[0] || b.getWest() > hb[2] || b.getNorth() < hb[1] || b.getSouth() > hb[3]) return hydrantStatus('Hydrants are only for Macon-Bibb. Move the map there.');
+  if (hydrantBusy) return; hydrantBusy = true; hydrantStatus('Loading hydrants…');
+  const env = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map(v => v.toFixed(5)).join(',');
+  const q = fmt => `${HYDRANTS.url}/query?where=1%3D1&geometry=${env}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=*&outSR=4326&resultRecordCount=2000&f=${fmt}`;
   try {
-    const env = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map(v => v.toFixed(5)).join(',');
-    const j = await getJ(`${HYDRANTS.url}/query?where=1%3D1&geometry=${env}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=OBJECTID,HydrantID,FACILITYID&outSR=4326&resultRecordCount=2000&f=geojson`);
+    let pts;
+    try { const j = await getJ(q('geojson')); pts = (j.features || []).filter(f => f.geometry?.type === 'Point').map(f => ({id: f.id ?? f.properties?.OBJECTID, ll: [f.geometry.coordinates[1], f.geometry.coordinates[0]], pr: f.properties || {}})); }
+    catch (e) { const j = await getJ(q('json')); pts = (j.features || []).filter(f => f.geometry && isFinite(f.geometry.x)).map(f => ({id: f.attributes?.OBJECTID ?? f.attributes?.FID, ll: [f.geometry.y, f.geometry.x], pr: f.attributes || {}})); }
     afterGesture(() => {
-      for (const f of j.features || []) {
-        const id = f.id ?? f.properties?.OBJECTID; if (id == null || hydrantSeen.has(id) || f.geometry?.type !== 'Point') continue;
-        hydrantSeen.add(id);
-        const [lng, lat] = f.geometry.coordinates, pr = f.properties || {}, tag = pr.HydrantID || pr.FACILITYID || '';
-        L.circleMarker([lat, lng], {radius: 5, color: '#fff', weight: 1.5, fillColor: '#e53935', fillOpacity: 1})
+      for (const {id, ll, pr} of pts) {
+        if (id == null || hydrantSeen.has(id)) continue; hydrantSeen.add(id);
+        const tag = pr.HydrantID || pr.FACILITYID || pr.TAGNUM_INT || '';
+        L.circleMarker(ll, {radius: 5, color: '#fff', weight: 1.5, fillColor: '#e53935', fillOpacity: 1})
           .bindPopup(`<b>🚒 Fire hydrant</b>${tag ? `<div class="small">ID ${esc(String(tag))}</div>` : ''}<div class="small muted">Macon Water Authority data</div>`).addTo(hydrantLayer);
       }
     });
-  } catch (e) { toast('Hydrant layer didn\'t load: ' + String(e.message || e).slice(0, 80)); }
+    hydrantStatus(pts.length ? `${pts.length} hydrant${pts.length === 1 ? '' : 's'} in this view` : 'The county\'s hydrant layer has none in this view.', pts.length ? 'good' : 'warn');
+  } catch (e) { hydrantStatus('The county\'s hydrant layer didn\'t answer: ' + String(e.message || e).slice(0, 90), 'warn'); }
   finally { hydrantBusy = false; }
 }
-function syncHydrants() { if (hydrantsOn) { hydrantLayer.addTo(map); loadHydrants(); } else map.removeLayer(hydrantLayer); }
+function syncHydrants() { if (hydrantsOn) { hydrantLayer.addTo(map); loadHydrants(); } else { map.removeLayer(hydrantLayer); hydrantStatus(''); } }
 map.on('moveend', () => loadHydrants());
 $('#chkHydrants').checked = hydrantsOn;
 $('#chkHydrants').onchange = e => { hydrantsOn = e.target.checked; ls.set('hydrants', hydrantsOn); syncHydrants();
-  if (hydrantsOn && map.getZoom() < HYDRANTS.minZoom) toast('Zoom in on Macon-Bibb to see hydrants'); };
+};
 syncHydrants();
 $('#chkOwners').checked = S.ownerLabels; $('#labelMinAc').value = String(S.labelMinAc);
 $('#chkOwners').onchange = e => { S.ownerLabels = e.target.checked; ls.set('ownerLabels', S.ownerLabels); scheduleOwnerLabels(); };
